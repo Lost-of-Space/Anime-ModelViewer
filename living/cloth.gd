@@ -9,20 +9,23 @@ extends SkeletonModifier3D
 # lies on the body she has now.
 #
 # Lengths in tables are model units, everything is simulated in world space.
-enum {SKIRT,SLEEVE,TAIL,LOCK,RIBBON}
+enum {SKIRT,SLEEVE,TAIL,LOCK,RIBBON,BOW}
 const RATE := 120.
 # How far a chain may fold: share of the straight distance over two links.
-const FOLD := {SKIRT:.975,SLEEVE:.97,TAIL:.93,LOCK:.95,RIBBON:.9}
+const FOLD := {SKIRT:.975,SLEEVE:.97,TAIL:.965,LOCK:.96,RIBBON:.9,BOW:.86}
 const GRAVITY := 12.3
 
 # Own bend of the family from its root to its tip, in radians per second, then
-# damping, share of gravity, resistance of the air.
+# damping, share of gravity, resistance of the air. The air is what makes things trail
+# behind a movement and then sink: it acts against the room, damping against the body.
 const FEEL := {
-	SKIRT:[38.,11.5,.46,.6,1.1],
-	SLEEVE:[30.,14.,.4,.3,1.],
-	TAIL:[15.,4.6,.3,.8,1.1],
-	LOCK:[24.,11.,.24,.55,.9],
-	RIBBON:[30.,14.,.22,.6,.9]
+	SKIRT:[28.,8.8,.5,.6,2.6],
+	SLEEVE:[26.,12.,.7,.3,1.5],
+	TAIL:[12.,4.3,.3,.8,3.],
+	LOCK:[18.,7.,.4,.55,2.2],
+	RIBBON:[20.,8.5,.4,.6,2.2],
+	# The bows on her heels: next to no spring, a lot of air.
+	BOW:[15.,8.5,.25,.8,7.]
 }
 
 # The panels of the skirt are drawn outside of their bones. How far, in the lower
@@ -66,6 +69,13 @@ var x := PackedVector3Array()
 var q := PackedVector3Array()
 var goal := PackedVector3Array()
 var before := PackedVector3Array()
+# Steps have a fixed length whatever the screen does. The picture is taken between the
+# last two of them, as a distance from the goal, so it neither trembles nor lags.
+var led := PackedVector3Array()    # goals of the last step
+var off_a := PackedVector3Array()
+var off_b := PackedVector3Array()
+var shown := PackedVector3Array()
+var debt := 0.
 var turns: Array[Basis] = []
 
 # Sewn sheets: [first point, columns, rows with the tip, kind, side]
@@ -76,8 +86,10 @@ var seam_give := PackedFloat32Array()
 var seam_least := PackedFloat32Array()
 var outward := {}                  # sheet index -> rest normals of its columns
 var frames := {}                   # sheet index -> rest frames of its points
+var lean := PackedVector3Array()   # how far legs carry each column of the skirt
 var tails: Array[int] = []
 var locks: Array[int] = []
+var bows: Array[Vector2i] = []     # point and leg
 
 # Solid parts, refreshed every frame
 var spine := -1
@@ -87,6 +99,8 @@ var head := -1
 var neck := -1
 var legs: Array[Vector3i] = []
 var arms: Array[Vector4i] = []
+var was_a := PackedVector3Array()
+var was_b := PackedVector3Array()
 var solid_a := PackedVector3Array()
 var solid_b := PackedVector3Array()
 var solid_r := PackedVector2Array()
@@ -161,10 +175,13 @@ func build(rig: Skeleton3D):
 	for i in rig.get_bone_count():
 		var key := rig.get_bone_name(i)
 		if not body_of.has(i) or key.ends_with("錘") or key.begins_with("裙_") or "袖_" in key or "胸" in key: continue
+		# Bumps on thigh and knee are part of the leg, they do not hang.
+		if key.ends_with("足2") or key.ends_with("ひざ2"): continue
 		var above := rig.get_bone_parent(i)
 		var what := RIBBON
 		if key.begins_with("Skn_B_Hair"): what = TAIL
 		elif "_Hair_" in key: what = LOCK
+		elif "鞋飾" in key: what = BOW
 		var body: Dictionary = body_of[i]
 		var p := place(rig,i)
 		var tip: Vector3 = p+(body.center-p)*2.
@@ -195,10 +212,20 @@ func build(rig: Skeleton3D):
 		if up>=0:
 			if what==TAIL: tails.append(n)
 			elif what==LOCK: locks.append(n)
+	# Bows keep the distance from the ankle they were drawn with.
+	for i in count:
+		if kind[i]!=BOW or free[i]==0: continue
+		var leg := 0 if rest[i].x>0. else 1
+		var a := place(rig,legs[leg].y)
+		var d := place(rig,legs[leg].z)-a
+		var t := clampf((rest[i]-a).dot(d)/d.length_squared(),0.,1.)
+		fat[i] = minf(.62,rest[i].distance_to(a+d*t)*.92)
+		bows.append(Vector2i(i,leg))
 	x.resize(count)
 	q.resize(count)
 	goal.resize(count)
 	before.resize(count)
+	for list in [led,off_a,off_b,shown]: list.resize(count)
 
 func add_sheet(rig: Skeleton3D, body_of: Dictionary, pattern: String, rows: int, columns: int, what: int, side: int):
 	if rig.find_bone(pattern%[0,0])<0: return
@@ -308,7 +335,7 @@ func press(i: int, part: int, extra: float):
 
 # Pushes a point out of a limb that belongs on the other side of the sheet. The way
 # out is given by the sheet, even when a quick leg is already half through it.
-func press_inside(p: Vector3, part: int, normal: Vector3, extra: float) -> Vector3:
+func press_inside(p: Vector3, part: int, normal: Vector3, extra: float, most := 2.4) -> Vector3:
 	var a := solid_a[part]
 	var d := solid_b[part]-a
 	var t := clampf((p-a).dot(d)/d.length_squared(),0.,1.)
@@ -316,13 +343,15 @@ func press_inside(p: Vector3, part: int, normal: Vector3, extra: float) -> Vecto
 	var r := lerpf(solid_r[part].x,solid_r[part].y,t)+extra
 	# Over a raised thigh cloth lies on top of it.
 	var over := normal.slide(d.normalized())
-	normal = over.normalized() if over.length()>.35 else (normal+Vector3.UP).normalized()
+	normal = (over+Vector3.UP*(1.-smoothstep(.2,.6,over.length()))).normalized()
 	var deep := way.dot(normal)
-	var room := deep*deep+r*r-way.length_squared()
-	if room<=0.: return Vector3.ZERO
-	var out := sqrt(room)-deep
-	if out<=0. or deep<-2.4*r: return Vector3.ZERO
-	return normal*out
+	if deep>=r or deep<-most*r: return Vector3.ZERO
+	# Beside the limb the sheet comes down like the side of a tent. A leg that slides
+	# in under it lifts it gradually, not by its whole thickness at once.
+	var beside := sqrt(maxf(0.,way.length_squared()-deep*deep))
+	var top := sqrt(r*r-beside*beside) if beside<.894*r else .447*r-(beside-.894*r)*2.
+	if top<=deep: return Vector3.ZERO
+	return normal*((top-deep)*smoothstep(-most*r,-.6*most*r,deep))
 
 # ------------------------------------------------------------------ simulation
 
@@ -352,10 +381,8 @@ func lay_over_legs(rig: Skeleton3D, sheet: Array, normals: PackedVector3Array, h
 	var hang := roots[root[sheet[0]]].hang
 	var first: int = sheet[0]
 	var columns: int = sheet[1]
-	var bends: Array[Basis] = []
-	bends.resize(sheet[2]*columns)
-	bends.fill(Basis.IDENTITY)
-	var bent := false
+	var wanted := PackedVector3Array()
+	wanted.resize(columns)
 	for k in 2:
 		var joint := rig.get_bone_global_rest(legs[k].x).origin
 		var straight := (rig.get_bone_global_rest(legs[k].y).origin-joint).normalized()
@@ -366,7 +393,6 @@ func lay_over_legs(rig: Skeleton3D, sheet: Array, normals: PackedVector3Array, h
 		axis = axis.normalized()
 		var angle := straight.angle_to(way)
 		if angle<.12: continue
-		bent = true
 		var towards := axis.cross(Vector3.DOWN).normalized()
 		for c in columns:
 			var side := rest[first+(sheet[2]-1)*columns+c].x*(1. if k==0 else -1.)
@@ -377,15 +403,19 @@ func lay_over_legs(rig: Skeleton3D, sheet: Array, normals: PackedVector3Array, h
 			var arm := rest[first+(sheet[2]-1)*columns+c]-joint
 			var room := maxf(.12,atan2(arm.dot(towards),-arm.y)-.95/arm.length())
 			share *= smoothstep(room,room+.65,angle)
-			if share<.01: continue
-			for row in range(2,sheet[2]):
-				var n: int = row*columns+c
-				var ramp := smoothstep(2.,-.4,rest[first+n].y-joint.y)
-				bends[n] = Basis(axis,angle*share*ramp)*bends[n]
-	if not bent: return
-	for n in range(2*columns,sheet[2]*columns):
-		var i := first+n
-		goal[i] = goal[i-columns]+hang*(bends[n]*(rest[i]-rest[i-columns]))*scale_now
+			wanted[c] += axis*angle*share
+	# Fabric does not change its mind at once when a leg passes by.
+	if fresh or lean.size()!=columns: lean = wanted
+	var ease := 1.-exp(-get_process_delta_time()*13.)
+	var joint_y := rig.get_bone_global_rest(legs[0].x).origin.y
+	for c in columns:
+		lean[c] = lean[c].lerp(wanted[c],ease)
+		var angle := lean[c].length()
+		if angle<.001: continue
+		for row in range(2,sheet[2]):
+			var i := first+row*columns+c
+			var bend := Basis(lean[c]/angle,angle*smoothstep(2.,-.4,rest[i].y-joint_y))
+			goal[i] = goal[i-columns]+hang*(bend*(rest[i]-rest[i-columns]))*scale_now
 
 func _process_modification():
 	var rig := get_skeleton()
@@ -396,6 +426,8 @@ func _process_modification():
 	if dt<=0.: dt = .000001
 	scale_now = rig.global_basis.x.length()
 	aim_goals(rig)
+	was_a = solid_a.duplicate()
+	was_b = solid_b.duplicate()
 	read_body(rig)
 	if fresh or goal[0].distance_to(before[0])>.4 or dt>.25:
 		fresh = false
@@ -405,33 +437,57 @@ func _process_modification():
 			before[i] = goal[i]
 			turns[i] = roots[root[i]].hang
 		for n in 12: collide()
-		for i in count: q[i] = x[i]
+		was_a = solid_a.duplicate()
+		was_b = solid_b.duplicate()
+		debt = 0.
+		for i in count:
+			q[i] = x[i]
+			led[i] = goal[i]
+			off_a[i] = x[i]-goal[i]
+			off_b[i] = off_a[i]
+	var now_a := solid_a.duplicate()
+	var now_b := solid_b.duplicate()
 	dt = minf(dt,.06)
-	var steps := maxi(1,ceili(dt*RATE-.01))
-	for n in steps: advance(dt/steps,dt,float(n+1)/steps)
-	for i in count: before[i] = goal[i]
+	debt += dt
+	while debt>=1./RATE:
+		debt -= 1./RATE
+		var share := clampf(1.-debt/dt,0.,1.)
+		for i in SOLIDS:
+			solid_a[i] = was_a[i].lerp(now_a[i],share)
+			solid_b[i] = was_b[i].lerp(now_b[i],share)
+		advance(1./RATE,share)
+	solid_a = now_a
+	solid_b = now_b
+	var part := debt*RATE
+	for i in count:
+		before[i] = goal[i]
+		shown[i] = goal[i]+off_a[i].lerp(off_b[i],part)
 	write(rig)
 
-func advance(h: float, dt: float, share: float):
+func advance(h: float, share: float):
 	var s := scale_now
 	var pulls: Array[Vector3] = []
 	for r in roots: pulls.append(Vector3.DOWN-r.hang*Vector3.DOWN)
 	var hh := h*h
 	for i in count:
 		var g := before[i].lerp(goal[i],share)
+		var lead := g-led[i]
+		led[i] = g
 		if free[i]==0:
 			q[i] = x[i]
 			x[i] = g if parent[i]<0 else x[parent[i]]+turns[parent[i]]*(rest[i]-rest[parent[i]])*s
 			continue
 		var p := x[i]
 		var step := p-q[i]
-		var lead := (goal[i]-before[i])*(h/dt)
 		q[i] = p
 		var pull := (g-p)*stiff[i]+pulls[root[i]]*sag[i]
 		x[i] = p+step*(1.-air[i]*h)-(step-lead)*(damp[i]*h)+pull*hh
 	hold(s)
 	collide()
 	hold(s)
+	for i in count:
+		off_a[i] = off_b[i]
+		off_b[i] = x[i]-led[i]
 
 # Chains keep their length and seams do not tear.
 func hold(s: float):
@@ -479,6 +535,16 @@ func collide():
 		if free[i]==0: continue
 		var extra := fat[i]*s
 		for part in [WAIST,CHEST,BUST,SHOULDERS,UPPER_L,UPPER_R]: press(i,part,extra)
+	for b in bows:
+		var part := SHIN_L+b.y
+		var a := solid_a[part]
+		var d := solid_b[part]-a
+		var way := x[b.x]-a-d*clampf((x[b.x]-a).dot(d)/d.length_squared(),0.,1.)
+		var gap := fat[b.x]*s-way.length()
+		if gap>0. and gap<fat[b.x]*s*.99:
+			var push := way.normalized()*gap
+			x[b.x] += push
+			q[b.x] += push*.92
 	for i in locks:
 		if free[i]==0: continue
 		var extra := fat[i]*s*.6
@@ -496,7 +562,7 @@ func collide_skirt(sheet: Array, normals: PackedVector3Array, s: float):
 		var reach := 5.2*s
 		if solid_b[part].distance_to(middle)>reach+solid_a[part].distance_to(solid_b[part]): continue
 		for n in range(2*columns,sheet[2]*columns):
-			var push := press_inside(x[first+n],part,-ways[n%columns],(.06+layer(n/float(columns),n%columns))*s).limit_length(.2*s)
+			var push := press_inside(x[first+n],part,-ways[n%columns],(.06+layer(n/float(columns),n%columns))*s,1.2).limit_length(.2*s)
 			if push==Vector3.ZERO: continue
 			# Fabric gives way as a soft dent, not at a single point.
 			var row := n-n%columns
@@ -515,11 +581,11 @@ func collide_skirt(sheet: Array, normals: PackedVector3Array, s: float):
 				var side := (1. if leg==0 else -1.)*normals[c].x
 				if side<-.75: continue
 				for part in ([THIGH_L+leg,SHIN_L+leg] if row>5 else [THIGH_L+leg]):
-					var push := press_inside(x[i],part,normal,.12*s)
+					var push := press_inside(x[i],part,normal,.24*s)
 					if push!=Vector3.ZERO:
 						x[i] += push
 						q[i] += push*.92
-					push = press_inside((x[i]+x[j])*.5,part,between,.08*s)
+					push = press_inside((x[i]+x[j])*.5,part,between,.2*s)
 					if push!=Vector3.ZERO:
 						x[i] += push
 						x[j] += push
@@ -556,7 +622,7 @@ func write(rig: Skeleton3D):
 		var k := 0
 		for row in sheet[2]-1:
 			for c in sheet[1]:
-				turns[sheet[0]+k] = sheet_frame(x,sheet[0],sheet[1],row,c)*rest_frames[k]
+				turns[sheet[0]+k] = sheet_frame(shown,sheet[0],sheet[1],row,c)*rest_frames[k]
 				k += 1
 	var inverse := rig.global_transform.affine_inverse()
 	var flat := inverse.basis.orthonormalized()
@@ -570,10 +636,10 @@ func write(rig: Skeleton3D):
 		var above := parent[i]
 		if kind[i]>=TAIL:
 			var base: Basis = turns[above] if above>=0 else roots[root[i]].turn
-			var way := x[aim[i]]-x[i]
+			var way := shown[aim[i]]-shown[i]
 			turns[i] = between(base*(rest[aim[i]]-rest[i]),way)*base
 		var up: Basis = local[root[i]].basis if above<0 else flat*turns[above]
-		var from: Vector3 = local[root[i]].origin if above<0 else inverse*x[above]
+		var from: Vector3 = local[root[i]].origin if above<0 else inverse*shown[above]
 		var back := up.transposed()
 		rig.set_bone_pose_rotation(b,(back*(flat*turns[i])).get_rotation_quaternion())
-		rig.set_bone_pose_position(b,back*(inverse*x[i]-from))
+		rig.set_bone_pose_position(b,back*(inverse*shown[i]-from))
