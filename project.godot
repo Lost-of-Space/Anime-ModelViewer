@@ -1,0 +1,16 @@
+config_version=5
+
+[application]
+config/name="ModelViewer"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.4", "GL Compatibility")
+
+[display]
+window/size/viewport_width=1200
+window/size/viewport_height=780
+window/dpi/allow_hidpi=true
+window/stretch/mode="disabled"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+anti_aliasing/quality/msaa_3d=2
