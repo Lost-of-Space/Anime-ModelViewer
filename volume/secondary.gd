@@ -19,7 +19,10 @@ class Link:
 	var torque := Vector3.ZERO
 	var shift := Vector3.ZERO
 	var shift_speed := Vector3.ZERO
-	var neighbours: Array[Link] = []
+	var compliance := 1.
+	# The active links array owns the bodies. Seams must not keep discarded
+	# cloth chains alive when Glass 05 replaces them with its cloth solver.
+	var neighbours: Array[WeakRef] = []
 
 var links: Array[Link] = []
 var fresh := true
@@ -53,8 +56,8 @@ func _ready():
 		if lookup.has(j.b):
 			# Lateral seam constraints share movement between adjacent panels.
 			if lookup.has(j.a):
-				lookup[j.a].neighbours.append(lookup[j.b])
-				lookup[j.b].neighbours.append(lookup[j.a])
+				lookup[j.a].neighbours.append(weakref(lookup[j.b]))
+				lookup[j.b].neighbours.append(weakref(lookup[j.a]))
 			continue
 		var key := rig.get_bone_name(i)
 		if seen.has(i) or key.ends_with("錘"): continue
@@ -77,8 +80,9 @@ func _ready():
 			limit = .085
 		elif "胸" in key and body.mode==1:
 			l.kind = "soft"
-			l.gain = 3.2
-			limit = .08
+			l.gain = 2.35
+			l.compliance = clampf(.7+body.mass*1.7,.7,1.1)
+			limit = .065
 		elif not key.begins_with("Ctr_"): continue
 		l.bone = i
 		l.frame = j.frame
@@ -111,6 +115,9 @@ func drape(rig: Skeleton3D, dt: float):
 	for strand in strands:
 		for i in strand: rig.set_bone_pose_rotation(i,(part*rig.get_bone_pose_rotation(i)).normalized())
 
+func shift(by: Vector3):
+	for l in links: l.previous += by
+
 func _process_modification():
 	var rig := get_skeleton()
 	var dt := get_process_delta_time()
@@ -142,9 +149,15 @@ func _process_modification():
 		var force := basis.transposed()*(Vector3.DOWN*9.81-accel)-Vector3.DOWN*9.81
 		l.torque = l.frame.transposed()*l.arm.cross(force)*l.gain
 		if l.kind=="soft":
-			var target := (force*.00125).limit_length(.014)
+			# The supporting bones and the outer weights move together, but
+			# the heavier outer weights settle slightly later. Limit strain
+			# smoothly instead of clipping every landing at the same height.
+			var load := force*Vector3(.52,1.,.68)*l.compliance
+			var target := load*.0012/sqrt(1.+load.length_squared()/235.)
+			var w := 26./sqrt(l.compliance)
+			var drag := 2.*w*(l.damping+.055)
 			for k in count:
-				l.shift_speed += ((target-l.shift)*620.-l.shift_speed*22.)*h
+				l.shift_speed += ((target-l.shift)*w*w-l.shift_speed*drag)*h
 				l.shift += l.shift_speed*h
 	if fresh:
 		fresh = false
@@ -152,8 +165,9 @@ func _process_modification():
 	for k in count:
 		for l in links:
 			var force := l.torque-l.angle*l.frequency*l.frequency
-			for n in l.neighbours:
-				force += (n.angle-l.angle)*85.
+			for neighbour in l.neighbours:
+				var n: Link = neighbour.get_ref()
+				if n: force += (n.angle-l.angle)*85.
 			l.spin += (force-l.spin*(2.*l.damping*l.frequency))*h
 		for l in links:
 			var next := l.angle+l.spin*h

@@ -34,17 +34,13 @@ func run():
 	assert(far>.25 and b.offset.length()<.2)
 	assert(b.foot_center(0).distance_to(b.home_spot(0))<.1 and b.foot_center(1).distance_to(b.home_spot(1))<.1)
 
-	# Studio: she holds still, joints follow the sliders, the pose survives.
-	app.toggle_menu()
-	app.route(0)
-	await wait(.4)
+	# A joint set by hand becomes the shape her arm returns to.
+	app.update_character(.016,true)
 	assert(not b.active and not b.held)
 	var arm: int = b.arms[0].x
 	app.angles[arm] = Vector3(0,0,50)
 	app.apply_joint(arm)
-	await wait(.3)
 	var posed: Vector3 = (b.at(b.arms[0].y)-b.at(arm)).normalized()
-	app.toggle_menu()
 	await wait(1.2)
 	var alive: Vector3 = (b.x[b.EL]-b.x[b.SL]).normalized()
 	print("Studio pose ",posed," alive ",alive)

@@ -77,6 +77,7 @@ func run():
 	press(wrist,true)
 	await watch(3.,func(t): pull(wrist+Vector2(minf(t*160.,330.),-20)))
 	var led: Vector3 = b.offset
+	var heading: float = b.yaw
 	press(Vector2(900,300),false)
 	await watch(1.8)
 	print("Touch led ",led," left at ",b.offset," steps ",b.steps," speed ",b.velocity.length())
@@ -84,7 +85,7 @@ func run():
 	assert(b.velocity.length()<.4 and not b.walking)
 	await watch(3.)
 	print("Touch settled ",b.velocity.length()," facing ",b.yaw)
-	assert(b.velocity.length()<.12 and absf(b.yaw)<.15 and b.offset.x>.3)
+	assert(b.velocity.length()<.12 and absf(angle_difference(heading,b.yaw))<.5 and b.offset.x>.3)
 	await rest()
 	print("Touch home, feet off by ",b.foot_center(0).distance_to(b.home_spot(0))," ",b.foot_center(1).distance_to(b.home_spot(1))," hips ",b.offset.length()," weight ",b.weight)
 	assert(b.foot_center(0).distance_to(b.home_spot(0))<.1 and b.foot_center(1).distance_to(b.home_spot(1))<.1)
@@ -111,6 +112,7 @@ func run():
 	print("Touch foot lift ",b.feet[0].lift)
 	assert(b.feet[0].lift>.04)
 	await rest()
+	assert(absf(angle_difference(b.yaw,0.))<.3)
 	assert(b.feet[0].lift<=0. and b.feet[1].lift<=0.)
 
 	print("Touch inside ",deepest,"cm tilt ",tallest," speed ",fastest," slide ",slid)

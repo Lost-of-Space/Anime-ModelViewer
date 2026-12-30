@@ -19,11 +19,11 @@ const GRAVITY := 12.3
 # damping, share of gravity, resistance of the air. The air is what makes things trail
 # behind a movement and then sink: it acts against the room, damping against the body.
 const FEEL := {
-	SKIRT:[28.,8.8,.5,.6,2.6],
-	SLEEVE:[26.,12.,.7,.3,1.5],
-	TAIL:[12.,4.3,.3,.8,3.],
-	LOCK:[18.,7.,.4,.55,2.2],
-	RIBBON:[20.,8.5,.4,.6,2.2],
+	SKIRT:[30.,9.6,.37,.6,2.45],
+	SLEEVE:[28.,11.,.55,.42,1.55],
+	TAIL:[13.,4.6,.29,.8,2.9],
+	LOCK:[19.,8.,.45,.55,2.2],
+	RIBBON:[22.,9.,.39,.6,2.1],
 	# The bows on her heels: next to no spring, a lot of air.
 	BOW:[15.,8.5,.25,.8,7.]
 }
@@ -44,6 +44,13 @@ class Root:
 	var tail := false
 
 var paused := false
+var brush := [1.,1.]          # how much an arm pushes the skirt, nothing while it swings by
+var draught := 0.             # how fast she runs, 0..1: long hair streams behind her
+var compression := 0.         # deep crouch crowds the hem between the limbs
+var flow := Vector3.ZERO
+var lift_pressure := 0.
+var exposure := PackedFloat32Array()
+var depth_weight := PackedFloat32Array()
 var fresh := true
 var roots: Array[Root] = []
 var scale_now := .1
@@ -87,6 +94,7 @@ var seam_least := PackedFloat32Array()
 var outward := {}                  # sheet index -> rest normals of its columns
 var frames := {}                   # sheet index -> rest frames of its points
 var lean := PackedVector3Array()   # how far legs carry each column of the skirt
+var lap := PackedFloat32Array()    # how far a column lies on both thighs, 0..1
 var tails: Array[int] = []
 var locks: Array[int] = []
 var bows: Array[Vector2i] = []     # point and leg
@@ -154,6 +162,8 @@ func add(i: int, p: Vector3, above: int, from: int, what: int, depth: float, thi
 	damp.append(2.*feel[2]*w)
 	sag.append(feel[3]*GRAVITY*depth)
 	air.append(feel[4])
+	depth_weight.append(depth*depth)
+	exposure.append(0.)
 	aim.append(-1)
 	kind.append(what)
 	fold.append(FOLD[what]*p.distance_to(rest[parent[above]]) if above>=0 and parent[above]>=0 else 0.)
@@ -260,6 +270,10 @@ func add_sheet(rig: Skeleton3D, body_of: Dictionary, pattern: String, rows: int,
 		var n := a.cross(axis).normalized()
 		if n.dot(rest[first+c]-middle)<0.: n = -n
 		normals.append(n)
+		if what==SKIRT:
+			# The trailing panels catch the air. Pleats above the knees stay close.
+			for row in range(1,rows+1):
+				exposure[first+row*columns+c] = smoothstep(.5,-.82,n.z)
 	outward[index] = normals
 	var rest_frames: Array[Basis] = []
 	for row in rows:
@@ -365,7 +379,13 @@ func aim_goals(rig: Skeleton3D):
 		r.turn = r.now.basis.orthonormalized()
 		r.hang = r.turn
 		# Long hair hangs from the head. It does not nod together with it.
-		if r.tail: r.hang = Basis(r.turn.get_rotation_quaternion().slerp(level.get_rotation_quaternion(),.8))
+		if r.tail:
+			r.hang = Basis(r.turn.get_rotation_quaternion().slerp(level.get_rotation_quaternion(),.8))
+			# Airflow lifts the hair at the nape first, the curls catch up
+			# through the strand constraints. A sideways pull bends it sideways.
+			var axis := Vector3.UP.cross(flow)
+			if axis.length_squared()>.0001:
+				r.hang = Basis(axis.normalized(),.29*lift_pressure)*r.hang
 		elif r.bone==spine: r.hang = Basis(r.turn.get_rotation_quaternion().slerp(hips.get_rotation_quaternion(),.6))
 	for i in count:
 		var r := roots[root[i]]
@@ -383,7 +403,11 @@ func lay_over_legs(rig: Skeleton3D, sheet: Array, normals: PackedVector3Array, h
 	var columns: int = sheet[1]
 	var wanted := PackedVector3Array()
 	wanted.resize(columns)
+	var taken := PackedFloat32Array()
+	taken.resize(columns)
+	var over := [PackedVector3Array(),PackedVector3Array()]
 	for k in 2:
+		over[k].resize(columns)
 		var joint := rig.get_bone_global_rest(legs[k].x).origin
 		var straight := (rig.get_bone_global_rest(legs[k].y).origin-joint).normalized()
 		var hip := frame*rig.get_bone_global_pose(legs[k].x).origin
@@ -396,26 +420,49 @@ func lay_over_legs(rig: Skeleton3D, sheet: Array, normals: PackedVector3Array, h
 		var towards := axis.cross(Vector3.DOWN).normalized()
 		for c in columns:
 			var side := rest[first+(sheet[2]-1)*columns+c].x*(1. if k==0 else -1.)
-			var share := smoothstep(-.1,.75,towards.dot(normals[c]))*smoothstep(-.1,1.8,side)
+			var share := smoothstep(-.1,.75,towards.dot(normals[c]))
 			if share<.01: continue
 			# The dress stands off the legs, most of all behind her. A thigh takes a panel
 			# along only after it has crossed that room.
 			var arm := rest[first+(sheet[2]-1)*columns+c]-joint
 			var room := maxf(.12,atan2(arm.dot(towards),-arm.y)-.95/arm.length())
 			share *= smoothstep(room,room+.65,angle)
-			wanted[c] += axis*angle*share
+			var own := smoothstep(-.1,1.8,side)
+			over[k][c] = axis*angle*share
+			wanted[c] += over[k][c]*own
+			taken[c] += own
+	# Knees bent together carry the pleats between them like a lap. Hanging down there,
+	# the cloth would be thrown up by one thigh and by the other in turn.
+	var resting := PackedFloat32Array()
+	for c in columns:
+		var high: Vector3 = over[0][c]
+		var low: Vector3 = over[1][c]
+		if high.length()<low.length():
+			high = over[1][c]
+			low = over[0][c]
+		# As high as the higher knee, as soon as the other one is up as well.
+		var both := smoothstep(.05,.35,low.length())
+		wanted[c] += high*both*maxf(0.,1.-taken[c])
+		resting.append(both)
 	# Fabric does not change its mind at once when a leg passes by.
-	if fresh or lean.size()!=columns: lean = wanted
-	var ease := 1.-exp(-get_process_delta_time()*13.)
+	if fresh or lean.size()!=columns:
+		lean = wanted
+		lap = resting
+	var ease := 1.-exp(-get_process_delta_time()*20.)
 	var joint_y := rig.get_bone_global_rest(legs[0].x).origin.y
 	for c in columns:
 		lean[c] = lean[c].lerp(wanted[c],ease)
+		lap[c] = lerpf(lap[c],resting[c],ease)
 		var angle := lean[c].length()
 		if angle<.001: continue
 		for row in range(2,sheet[2]):
 			var i := first+row*columns+c
 			var bend := Basis(lean[c]/angle,angle*smoothstep(2.,-.4,rest[i].y-joint_y))
 			goal[i] = goal[i-columns]+hang*(bend*(rest[i]-rest[i-columns]))*scale_now
+
+func shift(by: Vector3):
+	for points in [x,q,goal,before,led,shown,solid_a,solid_b,was_a,was_b]:
+		for i in points.size(): points[i] += by
 
 func _process_modification():
 	var rig := get_skeleton()
@@ -431,6 +478,8 @@ func _process_modification():
 	read_body(rig)
 	if fresh or goal[0].distance_to(before[0])>.4 or dt>.25:
 		fresh = false
+		flow = Vector3.ZERO
+		lift_pressure = 0.
 		for i in count:
 			x[i] = goal[i]
 			q[i] = goal[i]
@@ -445,6 +494,7 @@ func _process_modification():
 			led[i] = goal[i]
 			off_a[i] = x[i]-goal[i]
 			off_b[i] = off_a[i]
+			shown[i] = x[i]
 	var now_a := solid_a.duplicate()
 	var now_b := solid_b.duplicate()
 	dt = minf(dt,.06)
@@ -459,9 +509,16 @@ func _process_modification():
 	solid_a = now_a
 	solid_b = now_b
 	var part := debt*RATE
+	var soften := compression*exp(-dt*32.)
 	for i in count:
+		var moved := goal[i]-before[i]
 		before[i] = goal[i]
-		shown[i] = goal[i]+off_a[i].lerp(off_b[i],part)
+		var next := goal[i]+off_a[i].lerp(off_b[i],part)
+		# Keep the animated attachment in sync, filter rapid changes of
+		# collision displacement when a fold touches both knees at once.
+		if kind[i]==SKIRT and free[i]!=0 and soften>0.:
+			next = next.lerp(shown[i]+moved,soften)
+		shown[i] = next
 	write(rig)
 
 func advance(h: float, share: float):
@@ -469,6 +526,12 @@ func advance(h: float, share: float):
 	var pulls: Array[Vector3] = []
 	for r in roots: pulls.append(Vector3.DOWN-r.hang*Vector3.DOWN)
 	var hh := h*h
+	# A wake takes a moment to develop and fades during braking. Use the
+	# measured movement, including lateral turns, rather than a looping wave.
+	var motion := (before[0].lerp(goal[0],share)-led[0])/h
+	flow = flow.lerp(motion.slide(Vector3.UP).limit_length(5.),1.-exp(-h*10.))
+	var pressure := smoothstep(.85,4.3,flow.length())
+	lift_pressure = lerpf(lift_pressure,pressure,1.-exp(-h*7.))
 	for i in count:
 		var g := before[i].lerp(goal[i],share)
 		var lead := g-led[i]
@@ -481,7 +544,44 @@ func advance(h: float, share: float):
 		var step := p-q[i]
 		q[i] = p
 		var pull := (g-p)*stiff[i]+pulls[root[i]]*sag[i]
-		x[i] = p+step*(1.-air[i]*h)-(step-lead)*(damp[i]*h)+pull*hh
+		var depth := depth_weight[i]
+		var wind := air[i]*(1.+.45*draught)
+		# Damp excessive lag when a strand's attachment rotates rapidly.
+		if kind[i]==SKIRT or kind[i]==TAIL:
+			var swing := smoothstep(1.6,6.5,((lead/h)-flow).length())
+			var gain := swing*(.3+.7*depth)
+			pull += (g-p)*gain*(82. if kind[i]==SKIRT else 44.)
+			pull -= (step-lead)/h*gain*7.
+			if p.y>g.y: pull.y -= (p.y-g.y)*gain*48.
+		match kind[i]:
+			TAIL:
+				# More drag on the loose ends. Vertical motion is less damped
+				# than forward travel, so the ends float over each footfall.
+				wind += (1.5+3.5*depth)*draught
+				pull.y += depth*(13.*lift_pressure+step.y/h*wind*.47*draught)
+			SKIRT:
+				var edge := depth*exposure[i]
+				var rise := clampf(motion.y,-1.6,1.6)
+				pull.y += edge*lift_pressure*(7.-rise*14.)
+				pull -= flow*edge*.55
+			SLEEVE:
+				# Keep the cuff around the wrist, with room for the seam to lag.
+				pull += (g-p).limit_length(.12)*depth*38.
+		x[i] = p+step*(1.-wind*h)-(step-lead)*(damp[i]*h)+pull*hh
+	# On the lap cloth lies still. It is carried there, not balanced on two knees.
+	for sheet in sheets:
+		if sheet[3]!=SKIRT or lap.size()!=sheet[1]: continue
+		for c in sheet[1]:
+			# Running it lies on the thigh that comes up and does not gather in front of it.
+			var back := exposure[sheet[0]+sheet[1]+c]
+			var lies := maxf(lap[c],.6*draught*(1.-.92*back))
+			if lies<.01: continue
+			var carried := 1.-exp(-h*32.*lies)
+			for row in range(2,sheet[2]):
+				var i: int = sheet[0]+row*sheet[1]+c
+				var by := (led[i]-x[i])*carried
+				x[i] += by
+				q[i] += by
 	hold(s)
 	collide()
 	hold(s)
@@ -559,10 +659,12 @@ func collide_skirt(sheet: Array, normals: PackedVector3Array, s: float):
 	# Hands and sleeves press from the outside, but only when they are near.
 	var middle := (x[first+4*columns]+x[first+4*columns+7])*.5
 	for part in [FORE_L,FORE_R,HAND_L,HAND_R]:
+		var firm_hand: float = brush[(part-FORE_L)%2]
+		if firm_hand<.02: continue
 		var reach := 5.2*s
 		if solid_b[part].distance_to(middle)>reach+solid_a[part].distance_to(solid_b[part]): continue
 		for n in range(2*columns,sheet[2]*columns):
-			var push := press_inside(x[first+n],part,-ways[n%columns],(.06+layer(n/float(columns),n%columns))*s,1.2).limit_length(.2*s)
+			var push := press_inside(x[first+n],part,-ways[n%columns],(.06+layer(n/float(columns),n%columns))*s,1.2).limit_length(.2*s)*firm_hand
 			if push==Vector3.ZERO: continue
 			# Fabric gives way as a soft dent, not at a single point.
 			var row := n-n%columns
@@ -576,21 +678,22 @@ func collide_skirt(sheet: Array, normals: PackedVector3Array, s: float):
 			var j := first+row*columns+(c+1)%columns
 			var normal := ways[c]
 			var between := (normal+ways[(c+1)%columns]).normalized()
+			var firm := .3*s*(1.-.9*maxf(lap[c],lap[(c+1)%columns])) if lap.size()==columns else .3*s
 			for leg in 2:
 				# Cloth behind the other leg cannot reach this one.
 				var side := (1. if leg==0 else -1.)*normals[c].x
 				if side<-.75: continue
 				for part in ([THIGH_L+leg,SHIN_L+leg] if row>5 else [THIGH_L+leg]):
-					var push := press_inside(x[i],part,normal,.24*s)
+					var push := press_inside(x[i],part,normal,.24*s).limit_length(firm)
 					if push!=Vector3.ZERO:
 						x[i] += push
-						q[i] += push*.92
-					push = press_inside((x[i]+x[j])*.5,part,between,.2*s)
+						q[i] += push*.98
+					push = press_inside((x[i]+x[j])*.5,part,between,.2*s).limit_length(firm)
 					if push!=Vector3.ZERO:
 						x[i] += push
 						x[j] += push
-						q[i] += push*.92
-						q[j] += push*.92
+						q[i] += push*.98
+						q[j] += push*.98
 
 func collide_sleeve(sheet: Array, normals: PackedVector3Array, s: float):
 	var first: int = sheet[0]

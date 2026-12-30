@@ -92,14 +92,11 @@ func run():
 	print("Cloth settles ",calm)
 	assert(calm<.6)
 
-	# In the studio nothing moves by itself.
-	app.toggle_menu()
-	app.route(0)
+	# While an animation of the file plays, the simulation rests.
+	app.update_character(.016,true)
+	assert(c.paused)
 	await create_timer(.4).timeout
-	assert(c.paused and c.fresh)
-	app.toggle_menu()
-	await create_timer(.4).timeout
-	assert(not c.fresh)
+	assert(not c.paused and not c.fresh)
 	DirAccess.remove_absolute(app.settings_path)
 	if FileAccess.file_exists(app.history_path): DirAccess.remove_absolute(app.history_path)
 	print("Cloth OK")

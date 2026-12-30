@@ -10,7 +10,7 @@ const PRESETS := {
 	"Сердита": {"怒り目":.69,"怒り":.65,"口角下げ左":.42,"口角下げ右":.42}
 }
 const REACTIONS := ["びっくり","お","上","笑い","下眼上","にやり","にこり","困る","口角下げ左","口角下げ右"]
-const LIDS := ["笑い","下眼上","びっくり","悲しむ","怒り目"]
+const LIDS := ["笑い","下眼上","びっくり","悲しむ","怒り目","じと目","眼角下"]
 var face: MeshInstance3D
 var brows: Dictionary
 var bones := {}
@@ -21,6 +21,7 @@ var paused := false
 var interacting := false
 var stride := 0.
 var travel := 0.
+var head_balance := 0.
 var follow := Vector3.ZERO
 var rise := 0.
 var weight := 0.
@@ -45,7 +46,11 @@ var awake := 0.
 var breath_phase := 0.
 var held_bone := -1
 var fingers := []
+var grasp := [[],[]]      # curls that a pose asks for: four fingers and the thumb
+var grasping := [0.,0.]
+var spread := [0.,0.]     # index and middle finger apart
 var mood := {}
+var given := {}           # face of a pose, shown while nothing else is chosen
 var arm_lag := {}
 var rng := RandomNumberGenerator.new()
 var relaxation := 0.
@@ -84,10 +89,11 @@ func rest_arms(dt: float, touch, angles: Array[Vector3], origin: Array[Quaternio
 
 func _ready():
 	var rig := get_skeleton()
-	face = rig.get_node("Face")
-	brows = rig.get_meta("brow_shapes")
+	face = rig.get_node_or_null("Face")
+	brows = rig.get_meta("brow_shapes",{})
 	for key in ["上半身","上半身2","首","頭","左目","右目","左肩","右肩","左手首","右手首"]:
 		bones[key] = rig.find_bone(key)
+	if bones["上半身2"]<0: bones["上半身2"] = rig.find_bone("上半身1")
 	for key in REACTIONS: weights[key] = 0.
 	find_fingers(rig)
 	for preset in PRESETS.values():
@@ -107,6 +113,7 @@ func find_fingers(rig: Skeleton3D):
 		var at := func(i: int) -> Vector3: return rig.get_bone_global_rest(i).origin
 		var along: Vector3 = (at.call(index).lerp(at.call(little),.5)-at.call(wrist)).normalized()
 		var palm: Vector3 = along.cross(at.call(index)-at.call(little)).normalized()
+		var fan := palm # turning around it spreads the fingers towards the index
 		if palm.y>0.: palm = -palm
 		var names := ["人指","中指","薬指","小指"]
 		for f in names.size():
@@ -115,13 +122,18 @@ func find_fingers(rig: Skeleton3D):
 				if bone<0: continue
 				var tip := rig.find_bone(jp+names[f]+["１","２","３"][mini(k+1,2)])
 				var base := rig.find_bone(jp+names[f]+["１","２","３"][mini(k,1)])
+				if tip<0 or base<0: continue
 				var direction: Vector3 = (at.call(tip)-at.call(base)).normalized()
+				if direction.cross(palm).length_squared()<.0001: continue
 				fingers.append({"bone":bone,"wrist":wrist,"axis":direction.cross(palm).normalized(),
+					"fan":fan,"apart":(1. if f==0 else (-.7 if f==1 else 0.)) if k==0 else 0.,
 					"gain":[.8,1.,.65][k]*(1.+.12*f),"order":f+k*.4,"side":1. if left else -1.,"curl":.2})
+		if rig.find_bone(jp+"親指１")<0 or rig.find_bone(jp+"親指２")<0: continue
 		for k in 2:
 			var bone := rig.find_bone(jp+"親指"+["１","２"][k])
 			if bone<0: continue
 			var direction: Vector3 = (at.call(rig.find_bone(jp+"親指２"))-at.call(rig.find_bone(jp+"親指１"))).normalized()
+			if direction.cross(palm).length_squared()<.0001: continue
 			fingers.append({"bone":bone,"wrist":wrist,"axis":direction.cross(palm).normalized(),
 				"gain":.45,"order":4.+k,"side":1. if left else -1.,"curl":.1})
 
@@ -132,9 +144,13 @@ func bend_fingers(rig: Skeleton3D, dt: float):
 		# She holds the hand that leads her, a little tighter when surprised.
 		if held_bone==f.wrist: goal = .72+.14*start+.12*travel
 		else: goal = lerpf(goal,.06,start*.8)
+		var hand := 0 if f.side>0. else 1
+		if grasping[hand]>0. and held_bone!=f.wrist: goal = lerpf(goal,grasp[hand][mini(int(f.order),4)],grasping[hand])
 		f.curl = lerpf(f.curl,goal,1.-exp(-dt*(7.-f.order*.6)))
 		var i: int = f.bone
-		rig.set_bone_pose_rotation(i,rig.get_bone_pose_rotation(i)*Quaternion(f.axis,f.curl*f.gain*awake))
+		var turn := Quaternion(f.axis,f.curl*f.gain*awake)
+		if f.get("apart",0.)!=0. and spread[hand]!=0.: turn = Quaternion(f.fan,f.apart*spread[hand]*grasping[hand]*awake)*turn
+		rig.set_bone_pose_rotation(i,rig.get_bone_pose_rotation(i)*turn)
 
 func feel():
 	mood.clear()
@@ -168,6 +184,7 @@ func _process(dt: float):
 	if presence and presence.shifted:
 		presence.shifted = false
 		if rng.randf()<.45 and alarm<.15 and next_blink-time>.5: next_blink = time
+	if not face: return
 	feel()
 	var t := time-next_blink
 	if t>.25: next_blink = time+rng.randf_range(2.3,5.7)
@@ -175,33 +192,42 @@ func _process(dt: float):
 	var w := time-wink_time
 	wink = smoothstep(0.,.11,w)*(1.-smoothstep(.34,.56,w))
 	var preset: Dictionary = PRESETS[expression]
+	var free := expression=="Спокій"
+	for key in given:
+		if not weights.has(key): weights[key] = 0.
+	# Fright, effort and a hand on her head are stronger than any pose.
+	var share: float = (1.-minf(1.,1.6*alarm))*(1.-.7*float(presence.strain))*(1.-float(presence.petting)) if presence and not paused else 0.
+	var closed: float = weights.get("まばたき",0.)
+	var shut := maxf(maxf(blink,wink),closed)
 	for key in weights:
 		var goal: float = preset.get(key,0.)
-		if expression=="Спокій": goal = mood.get(key,0.)
-		if key=="にやり" and expression=="Спокій":
+		if free: goal = maxf(mood.get(key,0.),given.get(key,0.)*share)
+		if key=="にやり" and free and given.is_empty():
 			goal += (1.-goal)*strength*(1.-minf(1.,2.*alarm))*(.12+.12*sin(time*.87)+.34*smoothstep(.3,1.,sin(time*.51)))
 		var value := lerpf(weights[key],goal,1.-exp(-dt*(16. if goal>weights[key] and alarm>.2 else 6.5)))
 		weights[key] = goal if absf(goal-value)<.0001 else value
-		if key in brows: continue
-		if key in LIDS: value *= 1.-maxf(blink,wink)
-		if key=="にやり" and expression=="Спокій": value = maxf(value,wink*.68)
+		if key in brows or key=="まばたき": continue
+		if key in LIDS: value *= 1.-shut
+		if key=="にやり" and free: value = maxf(value,wink*.68)
 		set_shape(key,value)
-	set_shape("まばたき",blink)
+	set_shape("まばたき",maxf(blink*(1.-wink),closed*(1.-wink)))
 	set_shape("ウィンク",wink)
 
 func set_shape(key: String, weight: float):
 	var index := face.find_blend_shape_by_name(key)
+	if index<0: return
 	if absf(face.get_blend_shape_value(index)-weight)>.0001:
 		face.set_blend_shape_value(index,weight)
 
 func rotate_joint(rig: Skeleton3D, key: String, angles: Vector3, amount: float):
 	var i: int = bones[key]
+	if i<0: return
 	rig.set_bone_pose_rotation(i,rig.get_bone_pose_rotation(i)*Quaternion.from_euler(angles*amount))
 
 # Turn the head towards a world point. Most of the torso's lean is cancelled,
 # because people keep their eyes level while the body underneath them moves.
 func aim_head(rig: Skeleton3D, dt: float):
-	if not presence: return
+	if not presence or bones["頭"]<0 or bones["上半身2"]<0: return
 	var frame := rig.global_basis.orthonormalized()
 	var head: int = bones["頭"]
 	var eyes := rig.global_transform*rig.get_bone_global_pose(head).origin+Vector3.UP*.07
@@ -213,6 +239,7 @@ func aim_head(rig: Skeleton3D, dt: float):
 	aim = aim.lerp(goal,1.-exp(-dt*24.))
 	var grabbed: bool = held_bone==head
 	var follow_head := goal*Vector2(presence.head_share())*(.4 if grabbed else 1.)
+	follow_head *= 1.-.84*head_balance
 	var rate := 6.2+5.*float(presence.startle)
 	for i in 2:
 		var a := look[i]-follow_head[i]
@@ -231,9 +258,11 @@ func aim_head(rig: Skeleton3D, dt: float):
 	tilt = lerpf(tilt,lean,1.-exp(-dt*4.))
 	rotate_joint(rig,"上半身2",Vector3(-look.y*.1,look.x*.17,0),awake)
 	var torso := rig.get_bone_global_pose(bones["上半身2"]).basis.orthonormalized().get_rotation_quaternion()
-	var level := Quaternion.IDENTITY.slerp(torso,.82)
+	# Glass 05 has already levelled the head over the stride. Only add
+	# the residual gaze here instead of cancelling torso tilt twice.
+	var level := Quaternion.IDENTITY.slerp(torso,.82*(1.-head_balance))
 	var pitch := -look.y-.12*rise+.14*pet-.1*float(presence.startle)
-	var wanted := level.inverse()*Quaternion.from_euler(Vector3(pitch,look.x,tilt))
+	var wanted := level.inverse()*Quaternion.from_euler(Vector3(pitch,look.x,tilt*(1.-head_balance)))
 	var limit := 1.15
 	var angle := wanted.get_angle()
 	if angle>PI: angle = TAU-angle
@@ -241,7 +270,8 @@ func aim_head(rig: Skeleton3D, dt: float):
 	wanted = Quaternion.IDENTITY.slerp(wanted,awake)
 	var neck := Quaternion.IDENTITY.slerp(wanted,.42)
 	var i: int = bones["首"]
-	rig.set_bone_pose_rotation(i,(neck*rig.get_bone_pose_rotation(i)).normalized())
+	if i>=0: rig.set_bone_pose_rotation(i,(neck*rig.get_bone_pose_rotation(i)).normalized())
+	else: neck = Quaternion.IDENTITY
 	rig.set_bone_pose_rotation(head,(neck.inverse()*wanted*rig.get_bone_pose_rotation(head)).normalized())
 	for eye in ["左目","右目"]: rotate_joint(rig,eye,Vector3(-gaze.y,gaze.x,0),awake)
 

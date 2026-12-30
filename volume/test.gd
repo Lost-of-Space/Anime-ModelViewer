@@ -21,7 +21,7 @@ func run():
 	var start: Vector2 = app.card.position
 	var click := InputEventMouseButton.new()
 	click.button_index = MOUSE_BUTTON_LEFT
-	click.position = app.card.get_global_transform()*Vector2(52,32)
+	click.position = app.card.get_global_transform()*Vector2(30,32)
 	var offset := click.position-start
 	click.pressed = true
 	root.push_input(click,true)
@@ -129,7 +129,7 @@ func run():
 	assert(absf(app.refraction-.6)<.001)
 	assert(absf(app.distance-4.05/1.4)<.001)
 	assert(is_equal_approx(app.yaw,PI*.5))
-	for i in [5,4,2,3,0]:
+	for i in [5,4,3,2,0]:
 		var b = app.menu.home.get_child(i)
 		click.position = b.get_global_transform()*(b.size*.5)
 		click.pressed = true
@@ -137,7 +137,7 @@ func run():
 		click.pressed = false
 		root.push_input(click,true)
 		await create_timer(.3).timeout
-		assert(app.active_view == [1,-1,2,0,4,3][i])
+		assert(app.active_view == [1,-1,2,5,4,3][i])
 		await RenderingServer.frame_post_draw
 		root.get_texture().get_image().get_region(Rect2(0,0,420,780)).save_png("res://.godot/menu%d.png"%i)
 		key.keycode = KEY_ESCAPE

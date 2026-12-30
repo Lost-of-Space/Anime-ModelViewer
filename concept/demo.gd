@@ -15,6 +15,7 @@ var orbit: Tween
 var zoom: HSlider
 var zoom_text: Label
 var frost_text: Label
+var bend_slider: HSlider
 var backdrop_mat: ShaderMaterial
 var info := VBoxContainer.new()
 var footer: Label
@@ -72,7 +73,7 @@ func _ready():
 	zoom = scale_control(magnify,0.6,2.8,1.,change_zoom)
 	var glass := group(207)
 	frost_text = caption(glass,"Заломлення скла")
-	scale_control(glass,0.,2.,1.,change_bend)
+	bend_slider = scale_control(glass,0.,2.,1.,change_bend)
 	var frame := group(298)
 	tool(frame,"По центру","focus",Vector2(274,48),reset_view,2)
 	get_viewport().size_changed.connect(arrange)

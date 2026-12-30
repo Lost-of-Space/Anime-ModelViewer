@@ -21,6 +21,10 @@ var latency := 0.
 var wander := Vector3.BACK
 var idle_focus := "viewer"
 var idle_left := 2.5
+var posing := false          # in a pose her eyes belong to the pose
+var hurried := false # running she keeps her eyes on the way
+var on_way := false          # walking by herself she watches where she goes
+var asked := Vector3.ZERO    # where it looks, in her own frame, or nothing for the viewer
 var last_point := Vector3.ZERO
 var last_contact := Vector3.ZERO
 var last_pointer := Vector2.INF
@@ -46,6 +50,10 @@ func reset():
 	focus = "viewer"
 	pending = ""
 	was_held = false
+
+func shift(by: Vector3):
+	last_point += by
+	last_contact += by
 
 func relax(value: float, goal: float, up: float, down: float, dt: float) -> float:
 	var next := lerpf(value,goal,1.-exp(-dt*(up if goal>value else down)))
@@ -109,15 +117,23 @@ func attend(dt: float, touch, balance, over_scene: bool):
 		match zone:
 			Zone.HEAD: goal = "viewer"
 			Zone.HAND,Zone.ARM:
-				if hold_time<1.: goal = "contact"
+				if balance.velocity.length()>1.85: goal = "path"
+				elif hold_time<1.: goal = "contact"
 				elif balance.velocity.length()>.2: goal = "path" if fmod(hold_time,2.8)<1.5 else "viewer"
 				else: goal = "contact" if fmod(hold_time,4.6)<.9 else "viewer"
 			_: goal = "contact" if hold_time<.9 else "viewer"
 	elif free_time<.7 and zone in [Zone.HAND,Zone.ARM]: goal = "contact"
+	elif hurried: goal = "path"
 	elif over_scene and near and pointer_rest<1.8: goal = "pointer"
+	elif posing: goal = "viewer" if asked==Vector3.ZERO else "asked"
 	else:
 		idle_left -= dt
-		if idle_left<=0.:
+		if on_way:
+			if idle_focus=="wander": idle_left = 0.
+			if idle_left<=0.:
+				idle_focus = "path" if idle_focus!="path" else "viewer"
+				idle_left = rng.randf_range(4.,8.) if idle_focus=="path" else rng.randf_range(1.,1.8)
+		elif idle_left<=0. or idle_focus=="path":
 			idle_left = rng.randf_range(1.6,4.2)
 			idle_focus = "wander" if idle_focus=="viewer" and rng.randf()<.7 else "viewer"
 			wander = Vector3(rng.randf_range(-.75,.75),rng.randf_range(-.2,.12),1.)
@@ -143,6 +159,7 @@ func head_share() -> Vector2:
 		"path": return Vector2(.62,.5)
 		"pointer": return Vector2(.6,.55)
 		"wander": return Vector2(.55,.5)
+		"asked": return Vector2(.6,.5)
 	return Vector2(.86,.8)
 
 func place(camera: Camera3D, touch, balance, pointer: Vector2) -> Vector3:
@@ -157,5 +174,6 @@ func place(camera: Camera3D, touch, balance, pointer: Vector2) -> Vector3:
 		"pointer":
 			var depth := (eyes-viewer).dot(-camera.global_basis.z)
 			return camera.project_position(pointer,maxf(.2,depth-.9))
+		"asked": return eyes+asked.rotated(Vector3.UP,balance.yaw)*2.
 		"wander": return eyes+wander.rotated(Vector3.UP,balance.yaw)*2.
 	return viewer

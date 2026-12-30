@@ -194,14 +194,74 @@ func read_physics(rig: Skeleton3D):
 	rig.set_meta("pmx_bodies",bodies)
 	rig.set_meta("pmx_joints",joints)
 
+# Normals without hard edges for the outlines. They travel as tangents, so the skeleton
+# turns them together with the skin.
+func smooth_normals() -> PackedVector3Array:
+	var meeting := {}
+	for i in vertices.size():
+		var spot := Vector3i((vertices[i]*2000.).round())
+		if not meeting.has(spot): meeting[spot] = PackedInt32Array()
+		meeting[spot].append(i)
+	var result := normals.duplicate()
+	for group in meeting.values():
+		if group.size()<2: continue
+		for i in group:
+			var sum := Vector3.ZERO
+			for j in group:
+				if normals[i].dot(normals[j])>-.3: sum += normals[j]
+			if sum.length()>.01: result[i] = sum.normalized()
+	return result
+
+# The face takes its shading from an even egg shape instead of every fold around the
+# nose and the mouth, the way faces are drawn.
+func round_face():
+	var egg := AABB()
+	for part in parts:
+		if part[2].resource_name!="颜": continue
+		egg = AABB(part[0][Mesh.ARRAY_VERTEX][0],Vector3.ZERO)
+		for p in part[0][Mesh.ARRAY_VERTEX]: egg = egg.expand(p)
+	if not egg.has_volume(): return
+	var middle := egg.position+egg.size*Vector3(.5,.5,.12)
+	var radius := egg.size*Vector3(.5,.62,.88)
+	for part in parts:
+		if not part[2].resource_name in ["颜","颜2"]: continue
+		var points: PackedVector3Array = part[0][Mesh.ARRAY_VERTEX]
+		var directions: PackedVector3Array = part[0][Mesh.ARRAY_NORMAL]
+		for i in points.size():
+			var way := ((points[i]-middle)/(radius*radius)).normalized()
+			# Under the chin the face has to meet the neck.
+			directions[i] = directions[i].lerp(way,.88*smoothstep(-.85,-.35,directions[i].y)).normalized()
+		part[0][Mesh.ARRAY_NORMAL] = directions
+
 func attach_meshes(rig: Skeleton3D):
 	var body := ArrayMesh.new()
 	var face := ArrayMesh.new()
-	face.blend_shape_mode = Mesh.BLEND_SHAPE_MODE_RELATIVE
 	var affected := {}
-	for key in shapes:
-		face.add_blend_shape(key)
-		affected.merge(shapes[key])
+	for key in shapes: affected.merge(shapes[key])
+	# Shapes are stored whole, not as differences. The format packs a normal into two
+	# numbers and cannot hold a zero, so differences used to turn the light on her face
+	# with every blink.
+	face.blend_shape_mode = Mesh.BLEND_SHAPE_MODE_NORMALIZED
+	var even := smooth_normals()
+	round_face()
+	for part in parts:
+		var moving := false
+		for index in part[1]:
+			if affected.has(index):
+				moving = true
+				break
+		# Blending would bend these. The face has no hard edges anyway.
+		if moving: continue
+		var tangents := PackedFloat32Array()
+		tangents.resize(part[1].size()*4)
+		for i in part[1]:
+			var k: int = part[1][i]*4
+			tangents[k] = even[i].x
+			tangents[k+1] = even[i].y
+			tangents[k+2] = even[i].z
+			tangents[k+3] = 1.
+		part[0][Mesh.ARRAY_TANGENT] = tangents
+	for key in shapes: face.add_blend_shape(key)
 	for part in parts:
 		var arrays: Array = part[0]
 		var remap: Dictionary = part[1]
@@ -213,16 +273,14 @@ func attach_meshes(rig: Skeleton3D):
 		var mesh := face if facial else body
 		var blends: Array[Array] = []
 		if facial:
-			var zeros := PackedVector3Array()
-			zeros.resize(remap.size())
 			for key in shapes:
-				var offsets := zeros.duplicate()
+				var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX].duplicate()
 				for index in shapes[key]:
-					if remap.has(index): offsets[remap[index]] = shapes[key][index]
+					if remap.has(index): points[remap[index]] += shapes[key][index]
 				var blend := []
 				blend.resize(Mesh.ARRAY_MAX)
-				blend[Mesh.ARRAY_VERTEX] = offsets
-				blend[Mesh.ARRAY_NORMAL] = zeros
+				blend[Mesh.ARRAY_VERTEX] = points
+				blend[Mesh.ARRAY_NORMAL] = arrays[Mesh.ARRAY_NORMAL]
 				blends.append(blend)
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays,blends)
 		mesh.surface_set_material(mesh.get_surface_count()-1,part[2])

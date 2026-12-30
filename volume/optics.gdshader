@@ -15,8 +15,8 @@ uniform vec4 engraving; // plate side, chevron direction, hover, handle width
 uniform sampler2D ink_map : filter_linear,repeat_disable;
 uniform vec3 ink_origin=vec3(0.);
 uniform vec2 cursor;
-uniform vec4 shapes[8];
-uniform vec4 states[8];
+uniform vec4 shapes[12];
+uniform vec4 states[12];
 varying vec3 local;
 
 void vertex(){
@@ -32,6 +32,18 @@ float rect(vec2 p,vec2 b,float r){
 	vec2 q=abs(p)-b+r;
 	return length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-r;
 }
+global uniform vec4 ui_milk;     // see controls/palette.gd
+global uniform vec4 ui_mint;
+global uniform vec4 ui_night;
+global uniform vec4 ui_halo;
+global uniform float ui_shade;
+global uniform float ui_shine;
+global uniform float ui_rainbow;
+// Pure light in the accent colour.
+vec3 mint_light(){
+	float low=min(ui_mint.r,min(ui_mint.g,ui_mint.b))*.7;
+	return (ui_mint.rgb-low)/max(.05,max(ui_mint.r,max(ui_mint.g,ui_mint.b))-low);
+}
 float bell(float x){return exp(-x*x);}
 float softbox(vec3 ray,vec3 light,vec2 extent){
 	vec3 side=normalize(cross(light,vec3(0.,0.,1.)));
@@ -41,7 +53,7 @@ float softbox(vec3 ray,vec3 light,vec2 extent){
 	return mask.x*mask.y*smoothstep(.15,.6,dot(ray,light));
 }
 vec3 project_controls(vec3 base, vec2 p, vec3 light){
-	for(int i=0;i<8;i++){
+	for(int i=0;i<12;i++){
 		vec4 s=shapes[i];
 		if(states[i].y<.001)continue;
 		vec2 v=p-s.xy;
@@ -53,9 +65,9 @@ vec3 project_controls(vec3 base, vec2 p, vec3 light){
 		float type=states[i].z;
 		float amount=states[i].y*smoothstep(-.32,.78,dot(-normalize(offset+.0001),v/s.zw));
 		float shade=1.-smoothstep(-softness,softness,d);
-		vec3 tint=type==2.?vec3(.60,.27,.94):(type>=4.?vec3(.14,1.,.94):vec3(.72,.85,.97));
+		vec3 tint=type==2.?ui_halo.rgb*ui_halo.a:(type>=4.?mint_light():vec3(.72,.85,.97));
 		if(type==5.) shade*=smoothstep(17.,39.,length(v+offset));
-		base*=1.-vec3(.54,.45,.34)*shade*amount*(type==2.?1.:.68);
+		base*=1.-vec3(.54,.45,.34)*shade*amount*(type==2.?1.:.68)*ui_shade;
 		base+=tint*bell((d+2.)/softness)*amount*(type==1.||type==3.?.10:.39);
 	}
 	return base;
@@ -147,25 +159,38 @@ void fragment(){
 		if(kind<=1) opacity*=1.-.46*transmission;
 		if(kind==0){
 			vec2 hit=local.xy+(transpose(orientation)*vec3(shift.x,-shift.y,0.)).xy;
+			// The light and shadow of the buttons shine through the top layer of the milk,
+			// which grows with the frost. Only what makes the panel denser lies below them.
+			base=mix(base,ui_milk.rgb,max(0.,(ui_milk.a-.216)/.784));
 			base=project_controls(base,hit,relative);
-			base=mix(base,vec3(.93,.95,.96),.17+.23*frost);
+			base=mix(base,ui_milk.rgb,min(ui_milk.a/.216,1.)*(.17+.23*frost));
 			vec2 corner=abs(local.xy)-(half_size-32.);
 			float inset=32.-length(max(corner,vec2(0.)))-min(max(corner.x,corner.y),0.);
 			base*=1.-.10*bell((inset-6.)/3.8);
 			base+=vec3(.035,.068,.070)*bell((inset-2.)/2.7);
-			for(int j=0;j<8;j++){
+			for(int j=0;j<12;j++){
 				if(states[j].z!=3.)continue;
 				// The track stays centered in the content area as its thumb moves.
 				float track_x=-engraving.x*engraving.w*.5+orientation[0].z*(states[j].x+10.)/orientation[2].z;
 				vec2 v=local.xy-vec2(track_x,shapes[j].y);
-				base=mix(base,vec3(.29,.33,.39),.68*(1.-smoothstep(.1,1.1,abs(v.y)))*(1.-smoothstep(135.,137.,abs(v.x))));
+				// The same groove as in controls/glass.gdshader, coloured up to the thumb.
+				float d=rect(v,vec2(137.,4.),4.);
+				float inside=1.-smoothstep(-.6,.6,d);
+				float thumb=shapes[j].x-track_x;
+				base=mix(base,vec3(.19,.24,.31),.15*inside);
+				base=mix(base,vec3(.07,.11,.17),.30*inside*bell((d+1.)/2.2)*smoothstep(-.4,1.,v.y*relative.y));
+				vec3 liquid=mix(mix(ui_mint.rgb,ui_mint.rgb*ui_mint.rgb,.85),mix(ui_mint.rgb,vec3(1.),.42),.5+v.y*.11);
+				base=mix(base,liquid,.92*(1.-smoothstep(-.6,.6,rect(v-vec2((thumb-136.)*.5,0.),vec2(max(3.,(thumb+136.)*.5),3.),3.))));
+				base+=.25*bell((d-.6)/.8)*smoothstep(.2,-1.,v.y*relative.y);
 			}
 		}else{
+			// Behind the button lies the panel, not the room itself.
+			if(kind!=2 && kind!=4) base=mix(base,ui_milk.rgb,max(0.,ui_milk.a-.216));
 			base=mix(base,vec3(.95,.96,.98),.40);
 			if(kind==1) opacity*=.69;
-			if(kind==2) base=vec3(.075,.07,.115)+base*.085;
+			if(kind==2) base=ui_night.rgb+base*(1.-ui_night.a);
 			if(kind==3) base=mix(base,vec3(1.),.59);
-			if(kind==4) base=mix(base,mix(vec3(.17,.69,.67),vec3(.68,1.,.94),.48-local.y*.022),.70);
+			if(kind==4) base=mix(base,mix(mix(ui_mint.rgb,ui_mint.rgb*ui_mint.rgb,.6),mix(ui_mint.rgb,vec3(1.),.52),.48-local.y*.022),ui_mint.a);
 			if(kind==5) {
 				float hue=dot(normalize(local.xy),vec2(cos(lamp+.84),sin(lamp+.84)));
 				vec3 rim=mix(vec3(.29,.19,.66),vec3(.10,.78,.73),hue*hue);
@@ -197,14 +222,14 @@ void fragment(){
 			base=mix(base,kind==2?vec3(.99):vec3(.085,.096,.13),coverage);
 			opacity=mix(opacity,alpha,coverage);
 		}
-		base+=spectrum*curved*(kind==5?.16:.076);
+		base+=spectrum*curved*(kind==5?.16:.076)*ui_rainbow;
 		base=mix(base,vec3(.79,.89,.95),fresnel);
 		float bevel=smoothstep(.04,.42,1.-abs(dot(n,orientation[2])));
-		base+=(shine*.52+bounce*.46+curved*sweep*.16)*mix(.09,1.,bevel);
-		float ink=handle.x<28.?.67:.38;
-		base=mix(base,vec3(.10,.14,.19),cut*(ink+.12*engraving.z));
+		base+=(shine*.52+bounce*.46+curved*sweep*.16)*mix(.09,1.,bevel)*ui_shine;
+		float ink=handle.x<28.?.92:.30;
+		base=mix(base,mix(vec3(.47,.50,.545),vec3(.34,.37,.42),engraving.z),cut*ink);
 		base+=vec3(.77,.90,1.)*(glint*.54+cut*.035*reach);
-		base+=bell((edge-.69)/.18)*(.11+.16*abs(dot(n,source)));
+		base+=bell((edge-.69)/.18)*(.11+.16*abs(dot(n,source)))*ui_shine;
 		base=1.-(1.-min(base,vec3(.91)))*exp(-max(base-.91,vec3(0.))*9.);
 	}
 	ALBEDO=OUTPUT_IS_SRGB?base:pow(base,vec3(2.2));

@@ -11,6 +11,12 @@ const STEP := 1./240.
 const Cloth = preload("res://living/cloth.gd")
 const Finder = preload("res://volume/interaction.gd")
 const Zone = preload("res://volume/presence.gd").Zone
+const Poses = preload("res://living/poses.gd")
+const Gait = preload("res://living/gait.gd")
+const Turn = preload("res://living/turn.gd")
+const RunGestures = preload("res://living/run_gestures.gd")
+var turn_plan := Turn.new()
+var gestures := RunGestures.new()
 enum {P,C,N,H,SL,SR,EL,ER,WL,WR,TL,TR,COUNT}
 const MASS: Array[float] = [.42,.21,.05,.08,.035,.035,.025,.025,.017,.017,.008,.008]
 const ROOM := Vector3(1.75,0.,1.2)
@@ -32,6 +38,21 @@ class Foot:
 	var pitch := 0.
 	var loose := Vector3.ZERO
 	var loose_yaw := 0.
+	var heading := 0.
+	var seen := Vector3.ZERO      # what is drawn, see pose_legs
+	var seen_speed := Vector3.ZERO
+	var seen_pitch := 0.
+	var phase := 0.               # of the stride, 0 when it touches the floor
+	var air := false
+	var started := 0.             # phase it left the floor at
+	var redirect := 0.            # shorter recovery on the first step out of a cut
+	var event := -1.
+	var ankle := Vector3.ZERO
+	var ankle_speed := Vector3.ZERO
+	var tracking := false
+	var slip := Vector3.ZERO      # what is left of the place it had before the walk
+	var slip_speed := Vector3.ZERO
+	var slip_pitch := 0.
 
 var rig: Skeleton3D
 var model: Node3D
@@ -66,6 +87,7 @@ var r := PackedVector3Array() # rest layout relative to the pelvis
 var links := []               # [a,b,length,stiffness]
 var unit := .1
 var home := Vector3.ZERO
+var bounds := ROOM            # how far from the middle she may walk
 var ground := -1.
 var sole := [-.05,.15,.045]   # heel, toe and half width around the ankle
 var ball := Vector2(-.15,.1)  # ankle to the ball of the foot, y and z
@@ -114,7 +136,11 @@ var soles: PackedVector2Array
 var yaw := 0.
 var yaw_speed := 0.
 var yaw_goal := 0.
+var alone := false # walking by herself, or coming to a stop after it
 var standing := 10.
+var rest_facing := NAN
+var pace_memory := 0.
+var head_balance := 0.
 var quiet := 0.
 var restless := 0.
 var next_shift := 3.
@@ -134,25 +160,86 @@ var offset := Vector3.ZERO
 # Walking: the weight travels along an even track, the feet are placed around it.
 var closing := false          # the step that brings the feet together again
 var paces := 0
+var paces_closed := 0
 var track := Vector3.ZERO
 var track_speed := Vector3.ZERO
-var sway := 0.
-var sway_speed := 0.
+var cycle := 0.               # phase of the stride, the left foot touches the floor at 0
+var gait := 0.                # 0 walking, 1 jogging, 2 running
+var gait_share := 0.          # how much of the gait is in her body, 0 when she stands
+var sink := 0.                # what the legs need to reach the floor at the ends of a step
+var carry := Vector3.ZERO     # the hips glide along this line
+var carry_last := Vector3.ZERO
+var carry_gap := Vector3.ZERO # and give up slowly what they were off it when she set off
+var carry_gap_speed := Vector3.ZERO
+var glide_time := 0.
+# What the recorded stride does to her at this moment, in the frame she faces.
+var step_hips := Quaternion.IDENTITY
+var step_chest := Quaternion.IDENTITY
+var step_head := Quaternion.IDENTITY
+var step_shift := Vector3.ZERO # of the hips against the even line they travel on
+var step_arms := [[Vector3.DOWN,Vector3.DOWN,Vector3.DOWN],[Vector3.DOWN,Vector3.DOWN,Vector3.DOWN]]
+var step_shoulders := [Vector3.ZERO,Vector3.ZERO]
+var arm_share: Array[float] = [0.,0.]      # how much an arm swings along, nothing while it is held
+var arm_motion := PackedVector3Array()
+var shape := PackedVector3Array() # where all of that puts the particles, around the hips
+var shape_last := PackedVector3Array()
+var upright_now := Basis.IDENTITY
+var onward := 1.             # 1 while she walks where she looks, 0 sideways and backwards
+var legs_share := 0.          # legs of a walk give in softer and turn their knees less
 var leaving := 0.
-var outrun := 0.              # the hips are too far ahead of the standing foot
 var arriving := false         # this step ends on her own spot in the middle
 var tension := 0.
+var yaw_steady := 0.          # what she turns to, without sudden changes of mind
+var turning := 0.             # the way around she has chosen
+var marching := Vector3.ZERO  # a walk of her own: direction and speed she was asked for
+var urge := 0.                # how long and how hard she has been asked to come along
+var stretch := 0.             # how far the hand is out of her reach
+var track_push := Vector3.ZERO
+var intent := Vector3.ZERO
+var pivoting := false
+var pivot_share := 0.
+var turn_sign := 0.
 var easing := false           # she is turning to free her arm
+const FOOT_RATE := 44.
+var fresh_feet := true
 var bracing := 0.             # muscles tighten when she is pushed, pulled or shaken
 var hand_last := Vector3.ZERO
 var hand_way := Vector3.ZERO
 var wobble := 0.
 var tone := [1.,1.]           # how much an arm works by itself
+var bend_way := [Vector3.ZERO,Vector3.ZERO] # where the drawn elbow points, in her own frame
+var eased := {}               # bone -> [rotation, turning speed] of what is drawn
 var custom := [false,false]
 var custom_dir := [[Vector3.DOWN,Vector3.DOWN],[Vector3.DOWN,Vector3.DOWN]]
 var roll := [0.,0.]
+var arm_rate := [30.,30.]
 var active := false
 var walls := []
+# A pose she was asked to take. Every arm takes it up and gives it up on its own.
+var pose_name := ""
+var pose := {}
+var grips := [{},{}]          # what each arm is about to do, kept while it lets go
+var hold := [0.,0.]
+var aim := [[Vector3.DOWN,Vector3.DOWN],[Vector3.DOWN,Vector3.DOWN]] # on the way there, in the frame of the chest
+var targets := [Vector3.ZERO,Vector3.ZERO] # where a wrist is wanted, from the shoulder
+var elbows := [Vector3.BACK,Vector3.BACK] # where they point while an arm is on its way
+var palms := [Vector3.DOWN,Vector3.DOWN]
+var by_way := [[],[]]         # places an arm passes first, to go around the body
+var passing := [0.,0.]
+var stance := 0.              # back, head, knees: only while she stands by herself
+var bearing := Vector3.ZERO
+var nod_pose := Vector3.ZERO
+var dip := 0.
+var hip_pose := Vector3.ZERO
+var tiptoe := 0.
+var shrug := [Vector2.ZERO,Vector2.ZERO] # shoulders of a pose: up and to the front
+var heel := [0.,0.]
+var knees_in := [0.,0.]
+var pose_age := 0.
+var beats := []               # when each little act of the pose comes next
+var acts := []                # and how much of it is there now
+var winked := false           # set for one frame, the face takes it from there
+var face_turn := 0.           # where she looks, the hand at her chin has to know
 
 func pos(i: int) -> Vector3:
 	return rig.get_bone_global_pose(i).origin
@@ -184,16 +271,27 @@ func bind(holder: Node3D, skeleton: Skeleton3D) -> bool:
 	if arms.size()!=2 or head<0 or chest<0: return false
 	if at(arms[0].x).x<at(arms[1].x).x: arms.reverse()
 	legs.clear()
+	var weights: PackedFloat32Array = rig.get_meta("skin_influence",PackedFloat32Array())
 	for i in 2:
 		var jp := "左" if i==0 else "右"
 		var suffix := " L" if i==0 else " R"
 		var side := "Left" if i==0 else "Right"
-		for names in [[jp+"足D",jp+"ひざD",jp+"足首D"],[jp+"足",jp+"ひざ",jp+"足首"],["Стегно"+suffix,"Коліно"+suffix,"Стопа"+suffix],[side+"UpperLeg",side+"LowerLeg",side+"Foot"]]:
+		var best := Vector3i(-1,-1,-1)
+		var score := -1.
+		# Some PMX exports retain a control leg and a deformation leg.
+		# Follow the chain that actually carries the mesh.
+		for names in [[jp+"足D",jp+"ひざD",jp+"足首D"],[jp+"足",jp+"ひざ",jp+"足首"],[jp+"足",jp+"膝",jp+"足首"],["Стегно"+suffix,"Коліно"+suffix,"Стопа"+suffix],[side+"UpperLeg",side+"LowerLeg",side+"Foot"],["mixamorig_"+side+"UpLeg","mixamorig_"+side+"Leg","mixamorig_"+side+"Foot"]]:
 			var leg := Vector3i(rig.find_bone(names[0]),rig.find_bone(names[1]),rig.find_bone(names[2]))
 			if leg.x>=0 and finder.ancestor(leg.x,leg.y) and finder.ancestor(leg.y,leg.z):
-				legs.append(leg)
-				break
+				var value := 0. if weights.is_empty() else weights[leg.x]+weights[leg.y]+weights[leg.z]
+				if value>score:
+					best = leg
+					score = value
+		if best.x<0: return false
+		legs.append(best)
 		toes[i] = rig.find_bone(jp+"足先EX")
+		if not finder.ancestor(best.z,toes[i]): toes[i] = rig.find_bone(jp+"つま先")
+		if not finder.ancestor(best.z,toes[i]): toes[i] = -1
 	if legs.size()!=2: return false
 	pelvis = -1
 	for key in ["下半身","Таз","Hips","mixamorig_Hips","hips","pelvis","Pelvis"]:
@@ -282,10 +380,44 @@ func fit_shoe(points: PackedVector3Array, floor_y: float):
 	ball = Vector2(floor_y-ankle.y,box.end.z*.48)
 
 func recenter():
+	if marching!=Vector3.ZERO: return
+	rest_facing = NAN
 	returning = true
 	homing = true
 
+func fence(on: bool):
+	bounds = ROOM if on else Vector3(INF,0.,INF)
+
+# Moves her and everything she remembers about places. Nothing she does changes.
+func shift(by: Vector3):
+	for i in x.size():
+		x[i] += by
+		last[i] += by
+	for foot in feet:
+		foot.place += by
+		foot.ankle += by
+		foot.from += by
+		foot.landing += by
+		foot.seen += by
+	contact += by
+	hand += by
+	hand_last += by
+	com += by
+	pressure += by
+	reference += by
+	anchor += by
+	track += by
+	carry += by
+	carry_last += by
+	for i in soles.size(): soles[i] += Vector2(by.x,by.z)
+	offset += by
+	model.position += by
+
 func begin(origins: Array[Quaternion], offsets: Array[Vector3]):
+	rest_facing = NAN
+	pace_memory = 0.
+	head_balance = 0.
+	set_responsive_turns(turn_plan.enabled)
 	origin = origins
 	angles = offsets
 	x.resize(COUNT)
@@ -309,6 +441,7 @@ func begin(origins: Array[Quaternion], offsets: Array[Vector3]):
 		foot.loose = Vector3.ZERO
 		foot.loose_yaw = 0.
 		foot.place = foot.rest+flat(base)
+		foot.tracking = false
 		foot.yaw = 0.
 		foot.lift = 0.
 		foot.pitch = 0.
@@ -335,6 +468,26 @@ func begin(origins: Array[Quaternion], offsets: Array[Vector3]):
 	head_spin = 0.
 	quiet = 0.
 	restless = 0.
+	urge = 0.
+	intent = Vector3.ZERO
+	track_speed = Vector3.ZERO
+	track_push = Vector3.ZERO
+	pivoting = false
+	pivot_share = 0.
+	turn_sign = 0.
+	gait = 0.
+	onward = 1.
+	eased.clear()
+	fresh_feet = true
+	marching = Vector3.ZERO
+	gait_share = 0.
+	legs_share = 0.
+	read_stride()
+	shape_last = shape.duplicate()
+	for foot in feet: foot.air = false
+	yaw_steady = 0.
+	turning = 0.
+	bend_way = [Vector3.ZERO,Vector3.ZERO]
 	# Let the arms find free room before time starts, or the first contact throws them.
 	for n in 40:
 		for i in [P,C,N,H,SL,SR]: x[i] = base+r[i]
@@ -456,6 +609,9 @@ func grab(camera: Camera3D, mouse: Vector2) -> bool:
 	contact = hit.point
 	hand = hit.point
 	held = true
+	hand_last = hand
+	hand_way = Vector3.ZERO
+	turn_plan.previous = mouse
 	moved = false
 	grabs += 1
 	pointer = mouse
@@ -483,6 +639,13 @@ func move_depth(amount: float):
 	moved = true
 
 func release():
+	if held and walking and turn_plan.enabled and held_foot<0:
+		# Finish over the supporting leg in the direction of travel. During
+		# an interrupted turn keep only a little of the angular momentum.
+		var course := atan2(track_speed.x,track_speed.z)
+		var arc := clampf(angle_difference(yaw,course),-.42,.42)
+		rest_facing = yaw+lerpf(yaw_speed*.075,arc,smoothstep(.3,1.8,track_speed.length()))
+	pace_memory = 0.
 	held = false
 	held_foot = -1
 	chain = Vector3i(-1,-1,-1)
@@ -530,6 +693,9 @@ var skirt := PackedFloat32Array()
 func measure_skirt():
 	skirt.clear()
 	if rig.find_bone("裙_9_14")<0: return
+	for c in 15:
+		for row in 10:
+			if rig.find_bone("裙_%d_%d"%[row,c])<0: return
 	skirt.resize(WAYS*LEVELS)
 	var chains := []
 	for c in 15:
@@ -586,7 +752,19 @@ func skirt_hit(from: Vector3, dir: Vector3, reach: float) -> float:
 
 func step(camera: Camera3D, dt: float, origins: Array[Quaternion], offsets: Array[Vector3], editing: bool):
 	if not ready or not is_instance_valid(rig): return
-	dt = minf(dt,.05)
+	# Never skip a short running contact on a long render frame. Advance
+	# the stride and IK together, not only the particle simulation.
+	dt = minf(dt,.08)
+	var slices := 1 if editing else maxi(1,ceili(dt*60.-.001))
+	# Spread pointer travel over the rendered frame, including at 30 Hz.
+	var from := turn_plan.previous
+	var to := pointer
+	for i in slices:
+		if held and turn_plan.enabled: pointer = from.lerp(to,float(i+1)/slices)
+		advance(camera,dt/slices,origins,offsets,editing)
+	pointer = to
+
+func advance(camera: Camera3D, dt: float, origins: Array[Quaternion], offsets: Array[Vector3], editing: bool):
 	for i in modified: rig.set_bone_pose_rotation(i,origins[i]*Quaternion.from_euler(offsets[i]*PI/180.))
 	modified.clear()
 	if editing:
@@ -603,34 +781,264 @@ func step(camera: Camera3D, dt: float, origins: Array[Quaternion], offsets: Arra
 	clock += dt
 	frame_time = dt
 	if held: aim_hand(camera,dt)
+	turn_plan.sample(self,camera,dt)
 	decide(dt)
+	var steady := turn_plan.enabled and walking and not (held and zone==Zone.HEAD)
+	head_balance = lerpf(head_balance,float(steady),1.-exp(-dt*(9. if steady else 5.)))
+	take_pose(dt)
 	walk(dt)
 	var count := clampi(ceili(dt/STEP-.01),1,14)
+	glide_time = 0.
 	for i in count: simulate(dt/count)
 	settle_state(dt)
 	apply()
 	if held: contact = grip_point()
 
+# ------------------------------------------------------------------ poses
+
+# Walks on by herself until she is told to stop: Vector3.ZERO.
+func march(way: Vector3):
+	marching = way
+	if way!=Vector3.ZERO:
+		rest_facing = NAN
+		alone = true
+		returning = false
+		homing = false
+
+# An empty name lets her stand as she likes.
+func strike(key: String):
+	if not key.is_empty(): rest_facing = NAN
+	pose_name = key if Poses.LIST.has(key) else ""
+	pose = Poses.LIST.get(pose_name,{})
+	pose_age = 0.
+	beats = pose.get("beats",[]).map(func(b): return b.at)
+	acts = beats.map(func(_b): return 0.)
+	for foot in feet:
+		foot.loose = Vector3.ZERO
+		foot.loose_yaw = 0.
+	quiet = 0.
+
+# What the pose asks for now: its own value and what the acts add to it.
+func asked(key: String, none):
+	var sum = pose.get(key,none)
+	for i in acts.size():
+		if acts[i]>0. and pose.beats[i].has(key): sum += pose.beats[i][key]*acts[i]
+	return sum
+
+func arm_asked(k: int, wanted: Dictionary, key: String, none):
+	var sum = wanted.get(key,none)
+	for i in acts.size():
+		if acts[i]>0.: sum += Poses.arm(pose.beats[i],k).get(key,none)*acts[i]
+	return sum
+
+# Nobody freezes in a pose. Now and then she nods, taps her chin, rises on her toes.
+func play_acts(dt: float):
+	pose_age += dt
+	winked = false
+	for i in beats.size():
+		var beat: Dictionary = pose.beats[i]
+		if stance<1.: # not before she has settled, and not on the way
+			acts[i] = move_toward(acts[i],0.,dt*3.)
+			if pose_age>beats[i]: beats[i] = pose_age+beat.at*.5
+			continue
+		var t: float = pose_age-beats[i]
+		if t<0.: continue
+		if beat.get("wink",false) and acts[i]==0. and t<.2: winked = true
+		var edge: float = minf(beat.get("edge",.4),beat.last*.5)
+		var there := smoothstep(0.,edge,t)*(1.-smoothstep(beat.last-edge,beat.last,t))
+		if beat.has("times"): there *= .5-.5*cos(TAU*beat.times*t/beat.last)
+		acts[i] = maxf(there,.0001)
+		if t>=beat.last:
+			acts[i] = 0.
+			beats[i] = pose_age+beat.every*rng.randf_range(.75,1.3)
+
+# The face that belongs to the pose. Led away she keeps only a trace of it.
+func expression() -> Dictionary:
+	if pose.is_empty(): return {}
+	var share := lerpf(.3,1.,stance)
+	var shapes := {}
+	for key in pose.get("face",{}): shapes[key] = pose.face[key]*share
+	for i in acts.size():
+		if acts[i]<=0.: continue
+		var other: Dictionary = pose.beats[i].get("face",{})
+		if other.is_empty(): continue
+		# An act has a face of its own, the one before makes room for it.
+		for key in shapes: shapes[key] *= 1.-acts[i]
+		for key in other: shapes[key] = shapes.get(key,0.)+other[key]*acts[i]*share
+	return shapes
+
+# Where the pose looks, in her own frame. Nothing: at the viewer.
+func glance() -> Vector3:
+	if pose.is_empty() or stance<.5: return Vector3.ZERO
+	for i in acts.size():
+		if acts[i]>.4 and pose.beats[i].has("look"): return pose.beats[i].look
+	return pose.get("look",Vector3.ZERO)
+
+func curls(k: int) -> Array:
+	var now: Array = grips[k].curl
+	for i in acts.size():
+		var more: Array = Poses.arm(pose.beats[i],k).get("curl",[]) if acts[i]>0. else []
+		if more.is_empty(): continue
+		now = now.duplicate()
+		for f in now.size(): now[f] += more[f]*acts[i]
+	return now
+
+func take_pose(dt: float):
+	play_acts(dt)
+	for k in 2:
+		var busy: bool = held and grip.side==k and held_foot<0
+		var wanted := {} if busy else Poses.arm(pose,k)
+		# Two hands never set off at the same moment.
+		if hold[k]<=0. and pose_age<wanted.get("wait",0.): wanted = {}
+		var trunk := trunk_frame().transposed()
+		if not wanted.is_empty():
+			if grips[k]!=wanted or hold[k]<=0.:
+				by_way[k] = way_around(k,wanted)
+				passing[k] = 0.
+			passing[k] += dt
+			if hold[k]<=0.:
+				aim[k] = [(trunk*(x[EL+k]-x[SL+k])).normalized(),(trunk*(x[WL+k]-x[EL+k])).normalized()]
+				elbows[k] = wanted.elbow.normalized()
+				palms[k] = wanted.palm.normalized()
+			# A new pose never turns a joint at once.
+			elbows[k] = follow_way(elbows[k],wanted.elbow.normalized(),dt)
+			var flat_hand: Vector3 = arm_asked(k,wanted,"palm",Vector3.ZERO)
+			# The hand follows a wave a moment later than the arm.
+			if wanted.has("sway"): flat_hand.x += waving(k,wanted,.9)*.75
+			palms[k] = follow_way(palms[k],flat_hand.normalized(),dt)
+			grips[k] = wanted
+			var goal := reach_for(k,wanted)
+			for j in 2: aim[k][j] = follow_way(aim[k][j],goal[j],dt)
+		hold[k] = move_toward(hold[k],0. if wanted.is_empty() else 1.,dt/(.2 if busy else .55))
+	stance = move_toward(stance,1. if not pose.is_empty() and not walking and not held else 0.,dt/.5)
+	var ease_in := 1.-exp(-dt*5.)
+	bearing = bearing.lerp(asked("back",Vector3.ZERO)*stance,ease_in)
+	nod_pose = nod_pose.lerp(asked("head",Vector3.ZERO)*stance,1.-exp(-dt*6.5))
+	hip_pose = hip_pose.lerp(asked("hips",Vector3.ZERO)*stance,1.-exp(-dt*4.))
+	dip = lerpf(dip,asked("crouch",0.)*stance,1.-exp(-dt*3.6))
+	tiptoe = lerpf(tiptoe,asked("tiptoe",0.)*stance,1.-exp(-dt*11.))
+	for k in 2:
+		shrug[k] = shrug[k].lerp(arm_asked(k,Poses.arm(pose,k),"shrug",Vector2.ZERO)*stance,ease_in)
+		heel[k] = lerpf(heel[k],(pose.heel[k] if pose.has("heel") else 0.)*stance,1.-exp(-dt*5.))
+		knees_in[k] = lerpf(knees_in[k],(pose.knee[k] if pose.has("knee") else 0.)*stance,1.-exp(-dt*4.))
+
+# Position of a waving hand, -1..1. She waves a few times, rests and waves again.
+func waving(k: int, wanted: Dictionary, late := 0.) -> float:
+	return wanted.sway.x*sin(clock*TAU*wanted.sway.y-late)*smoothstep(.6,1.,hold[k])*lerpf(.25,1.,smoothstep(-.6,.1,sin(pose_age*.95)))
+
+# Turns a direction towards another one: a soft start and end, never faster than an arm
+# moves by itself.
+func follow_way(now: Vector3, goal: Vector3, dt: float) -> Vector3:
+	var angle := now.angle_to(goal)
+	if angle<.0005: return goal
+	var step := minf(angle*(1.-exp(-dt*6.)),dt*3.6)
+	var axis := now.cross(goal)
+	if axis.length()<.001: axis = now.cross(Vector3.BACK if absf(now.z)<.9 else Vector3.UP)
+	return now.rotated(axis.normalized(),step)
+
+# Directions of the upper arm and the forearm that bring the wrist to its place.
+func reach_for(k: int, wanted: Dictionary) -> Array:
+	var side := 1. if k==0 else -1.
+	var mirror := Vector3(side,1.,1.)
+	var place: Vector3 = arm_asked(k,wanted,"wrist",Vector3.ZERO)
+	var on_way := false
+	if by_way[k].size():
+		var there: Vector3 = trunk_frame().transposed()*(x[WL+k]-x[SL+k])
+		var stop: Vector3 = by_way[k][0]*mirror*unit-r[SL+k]
+		if there.distance_to(stop)<.9*unit or passing[k]>1.4:
+			by_way[k].pop_front()
+			passing[k] = 0.
+		if by_way[k].size():
+			place = by_way[k][0]
+			on_way = true
+	if wanted.has("sway"):
+		var by := waving(k,wanted)
+		place += Vector3(by,-absf(by)*.22,0.)
+	var a: float = links[8+k*3][2]
+	var b: float = links[9+k*3][2]
+	var way: Vector3 = place*mirror*unit-r[SL+k]
+	if not on_way and wanted.has("on"):
+		# A hand that rests on something stays there, whatever the chest is doing.
+		var base := x[P]
+		var frame := Basis(Quaternion(Vector3.UP,yaw)*Quaternion.from_euler(hip_pose))
+		if wanted.on=="chin":
+			base = x[H]
+			frame = Basis(Vector3.UP,yaw+face_turn+nod_pose.y)
+		way = trunk_frame().transposed()*(base+frame*(place*mirror*unit)-x[SL+k])
+	targets[k] = way
+	var length := clampf(way.length(),absf(a-b)+.02*unit,(a+b)*.995)
+	var axis := way.normalized()
+	var along := (length*length+a*a-b*b)/(2.*length)
+	var pole: Vector3 = (elbows[k]*mirror).slide(axis).normalized()
+	var elbow := axis*along+pole*sqrt(maxf(0.,a*a-along*along))
+	return [elbow.normalized(),(axis*length-elbow).normalized()]
+
+# To the back and from the back an arm goes around the body, not across it.
+func way_around(k: int, wanted: Dictionary) -> Array:
+	var there: Vector3 = (trunk_frame().transposed()*(x[WL+k]-x[C])+r[C])/unit
+	var close := there.x*(1. if k==0 else -1.)<2.4
+	var beside := Vector3(3.7,.6,.4)
+	if wanted.has("via"):
+		if close and there.z<-.9: return []
+		return [beside,wanted.via] if close and there.z>.4 else [wanted.via]
+	return [Vector3(3.3,.6,-2.),beside] if close and there.z<-.9 else []
+
+func holding(k: int) -> float:
+	return smoothstep(0.,1.,hold[k])
+
+# ------------------------------------------------------------------ will
+
 func decide(dt: float):
+	if held: alone = false
 	pull = pull.lerp(force if held else Vector3.ZERO,1.-exp(-dt*9.))
 	tension = lerpf(tension,flat(pull).length()*.16,1.-exp(-dt*8.))
 	# Follow the hand once the pull lasts. She is led, not dragged.
 	var goal := Vector3.ZERO
+	stretch = 0.
 	if held and moved and held_foot<0:
 		var lead := Vector3.ZERO
 		if grip.side>=0:
 			var span: float = links[8][2]+links[9][2]
 			lead = flat(hand-x[SL+grip.side])
 			# Her arm stretches out towards whoever leads her.
-			lead = lead-lead.limit_length(span*lerpf(.94,.83,agreement))
+			# A small reach must not shorten its own threshold over time.
+			var overreach := maxf(0.,lead.length()-.94*span)
+			var follow := agreement*smoothstep(.06,.35,overreach/span)
+			lead = lead-lead.limit_length(span*lerpf(.94,.83,follow))
 			lead *= 1.-smoothstep(.72,.95,(hand-x[SL+grip.side]).normalized().y)
 		else:
 			lead = flat(hand-grip_point())
-			lead = lead-lead.limit_length(.05)
-		var wanted := lead.length()>.012
-		agreement = move_toward(agreement,float(wanted),dt/(.3+.45*startle if wanted else .5))
-		goal = (lead*3.).limit_length(TOP_SPEED)*smoothstep(.1,.6,agreement)*(1.-.5*startle)
-	else: agreement = move_toward(agreement,0.,dt*3.)
+			# Pressed down she sinks where she stands. That is no reason to walk off.
+			lead = lead-lead.limit_length(.05+.7*maxf(0.,grip_point().y-hand.y))
+		stretch = lead.length()
+		var wanted := stretch>unit*.15
+		var response_time := lerpf(.3+.45*startle,.115,turn_plan.flick)
+		agreement = move_toward(agreement,float(wanted),dt/(response_time if wanted else .5))
+		# Distance limits the stopping speed. Only sustained tension invites a run.
+		var pace := lerpf(.32,WALK_SPEED,smoothstep(0.,.46,stretch))
+		var hurry := smoothstep(.15,.92,urge)*smoothstep(.25,.88,stretch)*smoothstep(.32,.9,agreement)
+		pace += (TOP_SPEED-WALK_SPEED)*hurry
+		if turn_plan.enabled and grip.side>=0:
+			# Match the guide's pace before the arm straightens again. A
+			# short prediction covers a step, never an unbounded chase.
+			var ahead := lead.normalized()
+			var guide := clampf(flat(hand_way).dot(ahead),0.,TOP_SPEED)
+			var same_way := smoothstep(.05,.85,track_speed.dot(ahead))
+			var requested := guide*same_way*smoothstep(.02,.36,stretch)*agreement
+			pace_memory = lerpf(pace_memory,requested,1.-exp(-dt*(6. if requested>pace_memory else 11.)))
+			var match_speed := minf(TOP_SPEED,pace_memory+stretch*1.3)
+			pace = maxf(pace,match_speed*same_way*agreement)
+			stretch += .16*pace_memory*same_way
+		var braking := lerpf(4.,9.,hurry)
+		goal = lead.normalized()*minf(pace,minf(stretch*4.6,sqrt(2.*braking*stretch)))*smoothstep(.1,.6,agreement)*(1.-.5*startle)
+	else:
+		agreement = move_toward(agreement,0.,dt*3.)
+		if marching!=Vector3.ZERO and not held: goal = marching
+	# Give a steady walking hand time to lead before breaking into a run.
+	# Only a long reach accelerates straight through the jog.
+	var insist := .13+.17*smoothstep(.25,.75,stretch)+.5*smoothstep(.74,1.12,stretch)
+	insist += 1.5*turn_plan.flick*smoothstep(.14,.68,stretch)
+	urge = clampf(urge+dt*(insist if stretch>.1 else -.85),0.,1.)
 	if returning:
 		# She slows down early enough to arrive, not to run past it.
 		var there := offset+velocity*.42
@@ -638,35 +1046,62 @@ func decide(dt: float):
 		if there.length()<.09 and offset.length()<.2:
 			returning = false
 			goal = Vector3.ZERO
-	# The room has walls.
+	# The room has walls, the open scene has none.
 	for axis in [0,2]:
-		var room: float = ROOM[axis]-absf(offset[axis])
-		if goal[axis]*offset[axis]>0.: goal[axis] *= clampf(room/.25,0.,1.)
-	wish = wish.lerp(goal,1.-exp(-dt*(5. if goal.length()>wish.length() else 7.)))
-	halting = goal==Vector3.ZERO
+		var room: float = bounds[axis]-absf(offset[axis])-unit
+		if goal[axis]*offset[axis]>0.: goal[axis] = signf(goal[axis])*minf(absf(goal[axis])*clampf(room/.25,0.,1.),sqrt(3.*maxf(0.,room)))
+	turn_plan.update(self,goal,dt)
+	if not turn_plan.steering(self,goal,dt): steer(goal,dt)
+	halting = goal.length()<.055 and turn_plan.phase==Turn.Phase.TRAVEL
 	if halting and wish.length()<.02: wish = Vector3.ZERO
 	# Knees give way to a downward pull and the heels leave the floor for an upward one.
 	var down := maxf(0.,-pull.y-(1.1 if walking else .4)) if held_foot<0 else 0.
 	var up := maxf(0.,pull.y) if held_foot<0 else 0.
-	crouch = lerpf(crouch,minf(2.6*unit,down*1.25*unit)+.22*unit*startle,1.-exp(-dt*7.))
-	rise = lerpf(rise,minf(.62*unit,maxf(0.,up-.5)*.4*unit)*(1.-smoothstep(.1,.4,velocity.length())),1.-exp(-dt*8.))
+	crouch = lerpf(crouch,minf(2.6*unit,down*1.25*unit)+.22*unit*startle+dip*unit,1.-exp(-dt*7.))
+	rise = lerpf(rise,(minf(.62*unit,maxf(0.,up-.5)*.4*unit)+tiptoe*unit)*(1.-smoothstep(.1,.4,velocity.length())),1.-exp(-dt*8.))
 	# Facing
-	var speed := wish.length()
+	var speed := intent.length()
 	standing = 0. if speed>.2 or walking else standing+dt
 	# Once let go she finishes the step the way she was facing.
 	# A tug away from the viewer is answered with a step back. If it lasts, she turns
 	# around and follows.
-	leaving = move_toward(leaving,1. if speed>.2 and wish.z<-.25*speed else 0.,dt*1.8)
+	leaving = move_toward(leaving,1. if speed>.2 and intent.z<-.25*speed else 0.,dt*1.8)
 	if speed>.2 and not halting and not (returning and offset.length()<.4):
-		var course := atan2(wish.x,wish.z+.14*speed)
+		# Led along she stays a little open to the viewer. On a walk of her own she looks ahead.
+		var course := atan2(intent.x,intent.z+(.08*speed if held else 0.))
 		var most := lerpf(1.45,2.7,smoothstep(.5,1.,leaving))
-		if absf(course)>2.4 and absf(yaw)>.3: course = absf(course)*signf(yaw)
+		# Turned that way already, there is nothing left to hesitate about.
+		if absf(yaw)>most-.2 and absf(angle_difference(yaw,course))<1.: most = PI
+		if marching!=Vector3.ZERO and not held: most = PI
+		if absf(course)>2.4 and absf(yaw)>.3 and most<PI: course = absf(course)*signf(yaw)
 		yaw_goal = clampf(course,-most,most)
 	# Coming home she turns to the viewer with her last steps.
 	elif returning and offset.length()<.45: yaw_goal = 0.
-	elif held: yaw_goal = clampf(yaw_goal+twist*dt*2.2,-1.3,1.3)
-	elif standing>.4: yaw_goal = 0.
-	if held and moved and held_foot<0 and grip.side>=0: ease_arm()
+	elif held:
+		yaw_goal = angle_difference(0.,yaw_goal+twist*dt*2.2)
+		# She would rather face the viewer, as long as that does not twist her arm.
+		if absf(yaw_goal)>1.3 and (grip.side<0 or arm_bearing()<1.):
+			yaw_goal = move_toward(yaw_goal,signf(yaw_goal)*1.3,dt*.9)
+	elif turn_plan.enabled and is_finite(rest_facing): yaw_goal = rest_facing
+	elif standing>.25: yaw_goal = 0.
+	if held and moved and held_foot<0 and grip.side>=0 and not (walking and turn_plan.enabled and speed>.2): ease_arm()
+	if turn_plan.phase!=Turn.Phase.TRAVEL:
+		yaw_goal = turn_plan.target_yaw(self)
+	elif pivoting:
+		# Keep the loaded knee facing the braking stride until weight transfers.
+		var course := atan2(intent.x,intent.z)
+		var arc := angle_difference(yaw,course)
+		if absf(arc)>2.55 and arc*turn_sign<0.: arc += turn_sign*TAU
+		var allowance := lerpf(1.42,.21,smoothstep(.55,2.45,track_speed.length()))
+		yaw_goal = yaw+clampf(arc,-allowance,allowance)
+	# Facing the other way she keeps to the side she began to turn to.
+	var round_to := angle_difference(yaw_steady,yaw_goal)
+	if turn_plan.phase==Turn.Phase.CUT: turning = turn_plan.sign_turn
+	if absf(round_to)>2.5 and round_to*turning<0.: round_to += TAU*signf(turning)
+	if absf(round_to)>.05: turning = signf(round_to)
+	var response := 11.+turn_plan.strength*turn_plan.urgency*12.
+	yaw_steady += clampf(round_to*(1.-exp(-dt*response)),-.5*response*dt,.5*response*dt)
+	yaw_goal = wrapf(yaw_steady,-PI,PI)
 	# Being shaken or pushed she tightens up at once and lets go slowly.
 	var way := (hand-hand_last)/dt if held and moved else Vector3.ZERO
 	hand_last = hand
@@ -678,8 +1113,42 @@ func decide(dt: float):
 		var busy: bool = held and grip.side==k and held_foot<0
 		tone[k] = move_toward(tone[k],.3 if busy else 1.,dt*(6. if busy else 1.1))
 
-# An arm that is led behind her back or too far across the chest is unpleasant.
-# She turns until it is in front of her or at her side again.
+func set_responsive_turns(enabled: bool):
+	gestures = RunGestures.new()
+	turn_plan = Turn.new()
+	turn_plan.enabled = enabled
+	turn_plan.previous = pointer
+
+func steer(goal: Vector3, dt: float):
+	var speed := track_speed.length() if walking else 0.
+	var forward := Vector3.BACK.rotated(Vector3.UP,yaw)
+	var strong := goal.length()>.14
+	var opposition := strong and speed>.28 and track_speed.normalized().dot(goal.normalized())<-.28
+	var across := forward.dot(goal.normalized())
+	if not pivoting and strong and (opposition or across<-.42):
+		turn_sign = signf(angle_difference(yaw,atan2(goal.x,goal.z)))
+		if absf(turn_sign)<.5: turn_sign = 1.
+		pivoting = true
+		urge = 0.
+	if not strong or (across>.83 and not opposition): pivoting = false
+	intent = goal
+	pivot_share = lerpf(pivot_share,float(pivoting),1.-exp(-dt*10.))
+	# A changed destination is known immediately, but momentum only changes
+	# under acceleration. Don't accelerate backwards while turning in place.
+	if pivoting:
+		urge = 0.
+		goal = goal.limit_length(.19+.42*smoothstep(.1,.85,across))*smoothstep(-.22,.55,across)
+	elif strong:
+		goal = goal.limit_length(lerpf(.44,TOP_SPEED,smoothstep(.05,.94,across)))
+	var rate := 15. if pivoting or goal.length()<wish.length() else 6.
+	wish = wish.lerp(goal,1.-exp(-dt*rate))
+
+# Direction of the leading hand, positive on the side of the arm it holds.
+func arm_bearing() -> float:
+	var way := flat(hand-(x[SL]+x[SR])*.5)
+	if way.length()<1.6*unit: return 0.
+	return angle_difference(yaw,atan2(way.x,way.z))*(1. if grip.side==0 else -1.)
+
 func ease_arm():
 	var side := 1. if grip.side==0 else -1.
 	var way := flat(hand-(x[SL]+x[SR])*.5)
@@ -735,8 +1204,8 @@ func walk(dt: float):
 	mass_center()
 	var lead := falling_point()
 	if held_foot>=0: walking = false
-	elif not walking and not halting and wish.length()>.13: set_off()
-	var still := not walking and com_speed.length()<.12 and not held
+	elif not walking and not halting and (wish.length()>.13 or pivoting): set_off()
+	var still := not walking and swinging<0 and shifting<0 and com_speed.length()<.12 and not held
 	quiet = quiet+dt if still else 0.
 	idle(dt)
 	var side := Vector3.RIGHT.rotated(Vector3.UP,yaw)
@@ -753,7 +1222,8 @@ func walk(dt: float):
 		reference = center+give+side*(weight*.075+.006*sin(clock*.83)+.004*sin(clock*1.9+1.))+Vector3.BACK.rotated(Vector3.UP,yaw)*.006*sin(clock*.61+2.)
 		var ahead := lead+flat(pull)/(omega*omega)*.8+flat(com_speed)*.1
 		var outside := ahead.distance_to(inside(soles,ahead))
-		var urgent := outside>(.02 if held or walking else .05)
+		var light_touch := held and held_foot<0 and stretch<.4*unit and absf(twist)<.35
+		var urgent := outside>(.02 if held and not light_touch else .05)
 		var errors := [0.,0.]
 		# Feet only care about each other. Where the weight rests is up to balance.
 		var gap_now := flat(feet[0].place-feet[1].place)
@@ -762,7 +1232,7 @@ func walk(dt: float):
 		if homing and not walking and offset.length()<.5:
 			for i in 2: errors[i] = foot_center(i).distance_to(home_spot(i))+.16*absf(angle_difference(feet[i].yaw,feet[i].loose_yaw))
 		var misfit := maxf(errors[0],errors[1])
-		restless = restless+dt if misfit>(.1 if held else .055) and not walking else 0.
+		restless = restless+dt if misfit>(.1 if held else .055) and not light_touch else 0.
 		var lifted := held_foot
 		if shifting<0:
 			if lifted>=0 and moved: shifting = lifted
@@ -775,6 +1245,13 @@ func walk(dt: float):
 				if absf(drift)>absf(fall.dot(side.cross(Vector3.UP)))*.8 and open<absf(feet[0].rest.x-feet[1].rest.x)*1.12: shifting = 0 if drift>0. else 1
 				else: shifting = 0 if foot_center(0).distance_to(ahead)>foot_center(1).distance_to(ahead) else 1
 			elif restless>((.1 if misfit>.2 else .25) if misfit>.08 else .5): shifting = 0 if errors[0]>errors[1] else 1
+			# A second step with the same foot cannot unwind the stance:
+			# its landing angle is limited by the stationary shoe. Exchange
+			# support even if the other shoe is already at its home position.
+			if homing and halting and not held and shifting>=0 and shifting==last_swing:
+				var other := 1-shifting
+				if absf(angle_difference(feet[other].yaw,yaw_goal))>.95:
+					shifting = other
 			shift_time = 0.
 		if shifting>=0:
 			shift_time += dt
@@ -784,19 +1261,96 @@ func walk(dt: float):
 			var gap := lead.distance_to(inside(sole_corners(support,.035*10.*unit),lead))
 			var patience := .1 if urgent else .5
 			# A foot taken by the hand leaves the floor only when the other one carries her.
-			if lifted>=0: patience = 1.6
-			elif not urgent: patience = .6
+			if lifted>=0:
+				# Guide the centre directly over the supporting sole before lift-off.
+				reference = base
+				patience = .42
+			elif not urgent:
+				var turn_gap := absf(angle_difference(feet[shifting].yaw,yaw_goal))
+				patience = lerpf(.56,.24,smoothstep(.25,.9,turn_gap))
 			if gap<(.004 if lifted>=0 else .02) or shift_time>patience: lift_foot(shifting,urgent)
 	else: anchor = Vector3.INF
 	if swinging>=0 and not walking: swing(dt,lead,side)
 	if not anchor.is_finite(): anchor = reference
 	var forward := Vector3.BACK.rotated(Vector3.UP,yaw)
-	stride = lerpf(stride,clampf((feet[0].place-feet[1].place).dot(forward)/.4,-1.,1.),1.-exp(-dt*14.))
+	if not walking: gait_share = lerpf(gait_share,0.,1.-exp(-dt*7.))
+	stride = lerpf(stride,0. if walking else clampf((feet[0].place-feet[1].place).dot(forward)/.4,-1.,1.)*.4,1.-exp(-dt*8.))
+	shape_last = shape.duplicate()
+	gestures.update(self,dt)
+	read_stride()
+	if walking: carry = hips_line()
 
 # ------------------------------------------------------------------ walking
 
-const TOP_SPEED := 1.15
-const BOTH := .2              # share of a step during which both feet stand
+const WALK_SPEED := 1.2
+const TOP_SPEED := 4.3
+
+# The recorded person at this moment of the stride, as much of them as there is speed.
+func read_stride():
+	var share := gait_share*lerpf(.35,1.,onward)
+	var lean := Gait.mix(Gait.LEAN,gait)
+	var long := leg_length(0)
+	step_hips = Quaternion.IDENTITY.slerp(Quaternion(Vector3.RIGHT,lean*.55)*Gait.turn("hips",cycle,gait),share)
+	step_chest = Quaternion.IDENTITY.slerp(Quaternion(Vector3.RIGHT,lean)*Gait.turn("chest",cycle,gait),share)
+	step_head = Quaternion.IDENTITY.slerp(Quaternion(Vector3.RIGHT,lean*.4)*Gait.turn("head",cycle,gait),share)
+	# The gaze goes first. Shoulders counterbalance the loaded leg.
+	var launch := turn_plan.drive*(1.-smoothstep(.3,1.3,gait))
+	step_hips = Quaternion(Vector3.RIGHT,.18*launch)*step_hips
+	step_chest = Quaternion.from_euler(Vector3(.13*turn_plan.load+.49*launch,turn_plan.lead,-.065*turn_plan.support-turn_plan.bank))*step_chest
+	step_head = Quaternion(Vector3.UP,turn_plan.lead*1.48)*step_head
+	step_chest = Quaternion.from_euler(gestures.chest)*step_chest
+	step_head = Quaternion.from_euler(gestures.chest*.42)*step_head
+	var tug := turn_plan.torso.rotated(Vector3.UP,-yaw)
+	var lean_in := Vector3(tug.z*.32,0.,-tug.x*.32)
+	step_chest = Quaternion.from_euler(lean_in)*step_chest
+	step_head = Quaternion.from_euler(lean_in*.36)*step_head
+	# No two steps of a person are the same: a slow drift keeps the loop from showing.
+	step_chest *= Quaternion.from_euler(Vector3(.012*sin(clock*.37),.022*sin(clock*.53+1.),.01*sin(clock*.71+2.))*share)
+	step_head *= Quaternion.from_euler(Vector3(.03*sin(clock*.43+.5),.05*sin(clock*.31),.022*sin(clock*.59+1.))*share)
+	step_shift = Vector3(Gait.number("hip_x",cycle,gait),Gait.drop(cycle,gait,step_length()),Gait.number("hip_z",cycle,gait))*long*share
+	shape.resize(COUNT)
+	arm_motion.resize(COUNT)
+	shape[P] = step_shift
+	shape[C] = step_shift+step_hips.slerp(step_chest,.5)*r[C]
+	shape[N] = shape[C]+step_chest*(r[N]-r[C])
+	shape[H] = shape[N]+step_head*(r[H]-r[N])
+	for k in 2:
+		var mirror := Vector3(1. if k==0 else -1.,1.,1.)
+		var p := cycle+.5*k
+		step_shoulders[k] = Gait.vector("shoulder",p,gait)*mirror*long*share
+		if k==turn_plan.pulled_side:
+			step_shoulders[k] += turn_plan.shoulder.rotated(Vector3.UP,-yaw)*unit*.46
+		var aside := Basis(Vector3.BACK,.03*sin(clock*.47+k*2.1)*mirror.x)*Basis(Vector3.RIGHT,.05*sin(clock*.61+k*1.3))
+		for i in 3: step_arms[k][i] = aside*(Gait.vector(["upper","lower","palm"][i],p,gait)*mirror).normalized()
+		var previous := arm_share[k]
+		arm_share[k] = 0. if custom[k] else share*(1.-holding(k))*smoothstep(.3,1.,tone[k])
+		arm_share[k] *= 1.-minf(.9,gestures.arms[k])
+		shape[SL+k] = shape[N]+step_chest*(r[SL+k]-r[N])+step_shoulders[k]
+		var end := shape[SL+k]
+		for i in 3:
+			end += step_arms[k][i]*links[8+k*3+i][2]
+			var id: int = [EL,WL,TL][i]+k
+			shape[id] = end
+			# Fade velocity, never the length of the arm. Taking the wrist
+			# mid-run must not pull it back towards the shoulder.
+			if shape_last.size()==COUNT:
+				var base := shape[SL+k]-shape_last[SL+k]
+				arm_motion[id] = base+(end-shape_last[id]-base)*(.5*(previous+arm_share[k]))
+
+# 0 for a walk, 1 for a run.
+func step_length() -> float: # compared with the recorded one
+	return track_speed.length()*2.*step_time()/(leg_length(0)*Gait.natural(gait))
+
+func running() -> float:
+	return smoothstep(0.,1.6,gait)
+
+# Share of the stride a foot stays on the floor.
+func stand_share() -> float:
+	var normal := Gait.value("stand",gait)+.05*(1.-smoothstep(.3,1.1,track_speed.length()))
+	# Lengthen contact as speed falls. Extending it to a walking contact
+	# at sprint speed would force the hips down onto the recovering knee.
+	var contact := lerpf(.46,.235,smoothstep(1.8,4.3,track_speed.length()))
+	return lerpf(normal,maxf(normal,contact),turn_plan.strength*turn_plan.momentum)
 
 func set_off():
 	walking = true
@@ -805,115 +1359,257 @@ func set_off():
 	shift_time = 0.
 	track = poise()
 	track_speed = flat(com_speed)
-	sway = 0.
-	sway_speed = 0.
-	if swinging<0:
-		# The foot on the side she turns to opens the way.
-		var turn := angle_difference(yaw,atan2(wish.x,wish.z))
-		shifting = (0 if turn>0. else 1) if absf(turn)>.3 else 1-last_swing
+	track_push = Vector3.ZERO
+	gait = 0.
+	sink = maxf(0.,rest_pos[pelvis].y-crouch+rise-x[P].y)
+	# The foot on the side she turns to opens the way.
+	var turn := angle_difference(yaw,atan2(intent.x,intent.z))
+	var first := (0 if turn>0. else 1) if absf(turn)>.3 else 1-last_swing
+	if swinging>=0: first = swinging
+	cycle = fposmod(stand_share()-.04-.5*first,1.)
+	for k in 2:
+		var foot := feet[k]
+		foot.phase = fposmod(cycle+.5*k,1.)
+		foot.air = swinging==k
+		if foot.air:
+			cycle = fposmod(lerpf(stand_share(),1.,progress)-.5*k,1.)
+			foot.from = foot.place
+			foot.from_yaw = foot.yaw
+			foot.landing = foot.place
+			foot.landing_yaw = foot.yaw
+			foot.started = stand_share()
+			foot.redirect = 0.
+		foot.slip = Vector3(INF,0.,0.)
+	shifting = -1
+	carry = hips_line()
+	carry_last = carry
+	carry_gap = x[P]-carry
+	carry_gap_speed = v[P]-track_speed
 
-# One step after another. The weight moves on evenly, passes over the standing foot
-# in the middle of the step and sinks a little when both feet are down.
+# The way of the hips is a smooth line. The phase of the stride runs along with it and
+# tells every foot when to leave the floor and when to come down.
 func stroll(dt: float):
 	var side := Vector3.RIGHT.rotated(Vector3.UP,yaw)
 	if not halting: closing = false
 	if closing:
 		# The end of the walk: come to rest between the feet.
-		var rest := (foot_center(0)+foot_center(1))*.5
-		if swinging>=0: rest = (foot_center(1-swinging)+flat(feet[swinging].landing)+Vector3(0.,0.,(sole[0]+sole[1]*.8)*.5).rotated(Vector3.UP,feet[swinging].landing_yaw))*.5
-		track_speed += ((rest-track)*30.-track_speed*10.)*dt
+		var rest := Vector3.ZERO
+		for foot in feet:
+			var at_yaw: float = foot.landing_yaw if foot.air else foot.yaw
+			rest += (flat(foot.landing if foot.air else foot.place)+sole_middle().rotated(Vector3.UP,at_yaw))*.5
+		# The foot behind has one more step to make, so she stops over the other one.
+		if paces_closed==0 and not feet[0].air and not feet[1].air:
+			var stays := 0 if feet[0].phase<feet[1].phase else 1
+			rest = flat(feet[stays].place)+sole_middle().rotated(Vector3.UP,feet[stays].yaw)-side*(1. if stays==0 else -1.)*absf(feet[0].rest.x-feet[1].rest.x)*.5
+		track_push = track_push.lerp(((rest-track)*24.-track_speed*9.5).limit_length(5.),1.-exp(-dt*16.))
+		track_speed += track_push*dt
 	else:
-		var want := wish if not halting else track_speed.limit_length(.5)
-		# She walks where she looks. Sideways and backwards there are only small steps
-		# until she has turned.
-		if not halting and want.length()>.4: want = want.limit_length(maxf(.4,want.length()*lerpf(.4,1.,smoothstep(-.1,.85,side.cross(Vector3.UP).dot(want.normalized())))))
-		track_speed = track_speed.move_toward(want,dt*1.9)
+		var want := wish if not halting else Vector3.ZERO
+		# Speed comes and goes softly, hurried steps grow out of slow ones.
+		# The same acceleration envelope for fast travel, with or without a guide.
+		var free := maxf(float(alone),smoothstep(1.3,3.4,maxf(want.length(),track_speed.length())))
+		var braking := pivoting or halting or want.length()<track_speed.length()-.2
+		var limit := lerpf(3.8,8.6,free) if braking else lerpf(2.6,6.,free)
+		if not braking: limit += 4.*turn_plan.flick
+		if turn_plan.phase==Turn.Phase.PUSH:
+			limit += 3.*turn_plan.drive
+		var change := ((want-track_speed)*(9. if braking else 5.)).limit_length(limit)
+		var cutting := turn_plan.phase==Turn.Phase.CUT
+		if cutting:
+			change = turn_plan.acceleration(self,want)
+			if feet[0].air and feet[1].air: track_push = Vector3.ZERO
+		track_push = track_push.lerp(change,1.-exp(-dt*(22. if cutting else (17. if braking else 9.))))
+		var next := track_speed+track_push*dt
+		if braking and not cutting and next.dot(track_speed)<0.:
+			track_push = Vector3.ZERO
+			next = Vector3.ZERO
+		track_speed = next
 	track += track_speed*dt
-	# The body may be held back. Her plan waits for it.
-	track += (poise()-side*sway-track).limit_length(.2)*(1.-exp(-dt*2.5))
-	var support := 1-swinging if swinging>=0 else (1-shifting if shifting>=0 else last_swing)
-	# How far the standing foot is ahead of the hips. This, not a clock, leads the steps.
 	var pace := track_speed.length()
-	var way := track_speed/maxf(pace,.001)
-	var under := (foot_center(support)-flat(x[P])).dot(way)/unit if pace>.12 else 0.
-	outrun = move_toward(outrun,smoothstep(2.4,4.5,-under) if swinging>=0 and not closing else 0.,dt*9.)
-	var goal := clampf((foot_center(support)-track).dot(side)*.42,-.055,.055)
-	if closing: goal = 0.
-	sway_speed += ((goal-sway)*80.-sway_speed*17.)*dt
-	sway += sway_speed*dt
-	if swinging<0:
-		shift_time += dt
-		if closing and shifting<0:
-			if track_speed.length()<.12: walking = false
-			return
-		if shifting<0: shifting = 1-last_swing
-		var wait := .06 if paces==0 else BOTH*step_time()
-		var trailing := (foot_center(shifting)-flat(x[P])).dot(way)/unit if pace>.12 else 0.
-		if shift_time>=wait or trailing<-4.4:
-			if halting: closing = true
-			lift_foot(shifting,false)
-			duration = step_time()*(1.-BOTH) if not closing else .5
-			paces += 1
-	if swinging>=0:
-		# When the hips get ahead of the plan the leg hurries to catch them.
-		var plan := (footfall() if paces>1 else pace*.05)-pace*(BOTH*step_time()*float(paces>1)+progress*duration)
-		var hurry := 1. if closing or pace<.12 else clampf(1.+.3*(plan/unit-under),1.,1.9)
-		stride_foot(dt,hurry)
+	var forward_speed := maxf(0.,track_speed.dot(side.cross(Vector3.UP)))
+	onward = lerpf(onward,forward_speed/maxf(.15,pace),1.-exp(-dt*10.))
+	var target_gait := Gait.style(forward_speed)
+	gait = lerpf(gait,target_gait,1.-exp(-dt*(11. if target_gait<gait else 7.)))
+	gait_share = lerpf(gait_share,smoothstep(.1,.9,pace),1.-exp(-dt*7.))
+	var stand := stand_share()
+	var stride_time := 2.*step_time()
+	# After the last step the stride stands still and only fades.
+	if not (closing and paces_closed>0 and swinging<0): cycle = fposmod(cycle+dt/stride_time,1.)
+	swinging = -1
+	for k in 2:
+		var foot := feet[k]
+		foot.phase = fposmod(cycle+.5*k,1.)
+		if not foot.air and foot.phase>=stand and foot.phase<stand+.25 and not (closing and paces_closed>0): leave_floor(k)
+		if foot.air: fly(k,dt,stand,stride_time)
+		if not foot.air: foot.event = clampf(foot.phase/stand-1.,-1.,0.)
+		if foot.air: swinging = k
+	progress = clampf((feet[swinging].phase-stand)/(1.-stand),0.,1.) if swinging>=0 else 1.
+	if halting and not closing and pace<.55 and swinging<0:
+		closing = true
+		paces_closed = 0
+	if closing and paces_closed>0 and swinging<0 and pace<.12: end_walk()
+	sink = lerpf(sink,leg_room(stand,stride_time)*smoothstep(0.,.6,pace),1.-exp(-dt*9.))
+	carry_last = carry
 
-# How far ahead of the hips a foot comes down, so that they pass over it in the
-# middle of its time on the floor.
-func footfall() -> float:
-	return track_speed.length()*step_time()*.5*(1.+BOTH)*(1. if paces>1 else .8)
-
-func stride_foot(dt: float, hurry := 1.):
-	var foot := feet[swinging]
-	var support := 1-swinging
-	var sign_side := 1. if swinging==0 else -1.
-	var base := foot_center(support)
-	var begins := progress<=0.
-	progress = minf(1.,progress+dt/duration*hurry)
-	var t := progress
-	var middle := Vector3(0.,0.,(sole[0]+sole[1]*.8)*.5)
-	var from: float = feet[support].yaw-feet[support].loose_yaw
-	var goal_yaw := from+clampf(angle_difference(from,yaw_goal),-.95,.95)
-	var across := Vector3.RIGHT.rotated(Vector3.UP,goal_yaw)
-	var spot: Vector3
-	# Decided once per step, so the foot never changes its mind in the air.
-	if begins: arriving = homing and not held and (offset+velocity*.4).length()<.34
-	if arriving: spot = base+(home_spot(swinging)-base).limit_length(6.4*unit)
-	elif closing: spot = base+across*sign_side*absf(feet[0].rest.x-feet[1].rest.x)
-	else:
-		spot = track.lerp(flat(x[P])+across*(track-flat(x[P])).dot(across),.7)
-		spot += track_speed*(duration*(1.-t)/hurry)+track_speed.normalized()*footfall()+across*sign_side*gait_width()*.5
-		# Legs do not cross and do not stretch further than they can.
-		var way := spot-base
-		var along := across.cross(Vector3.UP)
-		spot = base+across*sign_side*clampf(way.dot(across)*sign_side,1.2*unit,5.2*unit)+along*clampf(way.dot(along),-5.*unit,7.2*unit)
-	spot -= middle.rotated(Vector3.UP,goal_yaw)
-	var commit := 1. if begins else (1.-smoothstep(.5,.95,t))*(1.-exp(-dt*24.))
-	foot.landing = foot.landing.lerp(Vector3(spot.x,foot.rest.y,spot.z),commit)
-	foot.landing_yaw = lerp_angle(foot.landing_yaw,goal_yaw,commit)
-	var travel := t*t*t*(10.+t*(-15.+6.*t))
-	foot.place = foot.from.lerp(foot.landing,travel)
-	foot.yaw = lerp_angle(foot.from_yaw,foot.landing_yaw,travel)
-	var length := smoothstep(.05,.7,foot.from.distance_to(foot.landing))
-	foot.lift = maxf(foot.lift*(1.-travel),lerpf(.25,1.1,length)*unit*pow(sin(PI*pow(t,.68)),2.))
-	# The toe leaves last and trails behind, the shin swings through, the heel lands first.
-	var trail := maxf(foot.from_pitch,1.05*length*smoothstep(0.,.3,t))
-	foot.pitch = lerpf(foot.from_pitch,trail,smoothstep(0.,.3,t))*(1.-smoothstep(.2,.8,t))-.2*length*smoothstep(.55,.95,t)
-	if t>=1.:
+func end_walk():
+	walking = false
+	track_speed = Vector3.ZERO
+	track_push = Vector3.ZERO
+	swinging = -1
+	shifting = -1
+	shift_time = 0.
+	progress = 1.
+	for foot in feet:
+		foot.air = false
+		foot.tracking = false
 		foot.lift = 0.
-		foot.peel = minf(0.,foot.pitch)
 		foot.peel_speed = 0.
+		foot.peel = foot.seen_pitch
 		foot.pitch = 0.
+	height_drop = maxf(0.,rest_pos[pelvis].y-crouch+rise-x[P].y)
+	# From here on she balances on the feet as they stand now.
+	soles = sole_corners(0,brace())
+	soles.append_array(sole_corners(1,brace()))
+	soles = Geometry2D.convex_hull(soles)
+	reference = (foot_center(0)+foot_center(1))*.5
+	pressure = reference
+	anchor = Vector3.INF
+
+func sole_middle() -> Vector3:
+	return Vector3(0.,0.,(sole[0]+sole[1]*.8)*.5)
+
+# Pelvis of a body that is in balance above a point of the floor.
+func hips_above(p: Vector3) -> Vector3:
+	return flat(p)-Vector3(0.,0.,feet[0].rest.z+sole_middle().z).rotated(Vector3.UP,yaw)
+
+# Where the hips want to be right now, with everything a step does to them.
+func hips_line() -> Vector3:
+	var place := hips_above(track)+flat(step_shift).rotated(Vector3.UP,yaw)
+	place += flat(pull).limit_length(2.)*.016
+	place += Vector3.RIGHT.rotated(Vector3.UP,yaw)*turn_plan.support*unit*.34
+	place.y = rest_pos[pelvis].y-crouch+rise-sink+step_shift.y-turn_plan.load*unit
+	return place
+
+# Height the hips have to give away on top, so that both ends of a step stay within reach.
+func leg_room(stand: float, stride_time: float) -> float:
+	var pace := track_speed.length()
+	var long: float = rest_pos[legs[0].x].y-rest_pos[legs[0].z].y
+	var reach := leg_length(0)*.994
+	var most := 0.
+	var whole := leg_length(0)*gait_share
+	for i in 9:
+		var p := stand*i/8.
+		var moment := gait_moment(p)
+		var tilt := Gait.foot_sample("pitch",p/stand-1.,gait)*gait_share
+		var ankle := pace*stride_time*(stand*Gait.value("ahead",gait)-p)-Gait.number("hip_z",moment,gait)*whole
+		var rolled := ankle_for(Vector3.ZERO,tilt,Quaternion.IDENTITY,p/stand-1.,0.)
+		var gap := ankle+rolled.z
+		most = maxf(most,long+Gait.drop(moment,gait,step_length())*whole-rolled.y-sqrt(maxf(.01,reach*reach-gap*gap)))
+	return most
+
+func leg_length(k: int) -> float:
+	return rest_pos[legs[k].x].distance_to(rest_pos[legs[k].y])+rest_pos[legs[k].y].distance_to(rest_pos[legs[k].z])
+
+func leave_floor(k: int):
+	var foot := feet[k]
+	foot.air = true
+	foot.from = foot.place
+	foot.from_yaw = foot.yaw
+	foot.started = foot.phase
+	foot.redirect = maxf(turn_plan.strength,turn_plan.drive)
+	foot.landing = Vector3.INF
+	last_swing = k
+	steps += 1
+	paces += 1
+
+func fly(k: int, dt: float, stand: float, stride_time: float):
+	var foot := feet[k]
+	# A pull may arrive after toe-off. Flatten the remaining swing
+	# gradually rather than completing a high heel recovery into the hips.
+	var redirect := turn_plan.momentum*turn_plan.strength
+	if foot.redirect<redirect:
+		foot.redirect = lerpf(foot.redirect,redirect,1.-exp(-dt*10.))
+	var other := feet[1-k]
+	var sign_side := 1. if k==0 else -1.
+	# Landed: the phase has come around.
+	var t := clampf((foot.phase-foot.started)/(1.-foot.started),0.,1.) if foot.phase>=foot.started-.02 else 1.
+	foot.event = t
+	var left := (1.-t)*(1.-foot.started)*stride_time
+	var from: float = other.yaw-other.loose_yaw
+	var goal_yaw := from+clampf(angle_difference(from,yaw+clampf(angle_difference(yaw,yaw_goal),-.5,.5)),-1.1,1.1)
+	if turn_plan.phase==Turn.Phase.CUT:
+		# Aim the free toe where the hips will be at touchdown.
+		var ahead := yaw_goal+clampf(yaw_speed*left,-.65,.65)
+		var arc := angle_difference(from,ahead)
+		if absf(arc)>2.5 and arc*turn_sign<0.: arc += turn_sign*TAU
+		var step_angle := lerpf(1.15,1.55,turn_plan.urgency)
+		goal_yaw = from+clampf(arc,-step_angle,step_angle)
+	var begins: bool = not foot.landing.is_finite()
+	if begins:
+		foot.heading = goal_yaw
+		foot.landing_yaw = foot.yaw+clampf(angle_difference(foot.yaw,goal_yaw),-1.3,1.3)
+		arriving = homing and not held and (offset+velocity*.4).length()<.34
+	foot.heading = lerp_angle(foot.heading,goal_yaw,1.-exp(-dt*12.))
+	var across := Vector3.RIGHT.rotated(Vector3.UP,foot.heading)
+	var middle := sole_middle()
+	var base := flat(other.landing if other.air and other.landing.is_finite() else other.place)+middle.rotated(Vector3.UP,other.yaw)
+	var spot: Vector3
+	if arriving: spot = base+(home_spot(k)-base).limit_length(6.4*unit)
+	elif closing:
+		var stance := across
+		if turn_plan.enabled and not held and not homing:
+			stance = Vector3.RIGHT.rotated(Vector3.UP,lerp_angle(other.yaw,foot.heading,.5))
+		spot = base+stance*sign_side*absf(feet[0].rest.x-feet[1].rest.x)
+	else:
+		# Down in front of where the hips will be, close to the line she walks on.
+		var horizon := left+stride_time*stand*Gait.value("ahead",gait)
+		var prediction := track_speed*horizon
+		if track_push.dot(track_speed)<0.:
+			var brake := -track_push.dot(track_speed.normalized())
+			var duration := minf(horizon,track_speed.length()/maxf(.01,brake))
+			prediction = track_speed.normalized()*(track_speed.length()*duration-.5*brake*duration*duration)
+		elif held and not pivoting:
+			# Anticipate the hips gathering speed under a sustained pull, but
+			# never reach farther than the requested pace warrants.
+			var gain := clampf((wish-track_speed).dot(track_speed.normalized()),0.,track_push.length()*horizon)
+			prediction += track_speed.normalized()*minf(.75*unit,.5*gain*horizon)
+		spot = track+prediction+across*sign_side*gait_width()*.5
+		if turn_plan.phase==Turn.Phase.CUT:
+			var release := smoothstep(-2.,.3,track_speed.dot(turn_plan.destination))
+			spot += turn_plan.entry_direction*unit*turn_plan.momentum*.65*(1.-release)
+			spot += (across*sign_side*.55*unit+wish*minf(.16,horizon))*release
+		if not other.air:
+			var way := spot-base
+			var along := across.cross(Vector3.UP)
+			var spacing := lerpf(.55,1.95,turn_plan.strength)
+			spot = base+across*sign_side*clampf(way.dot(across)*sign_side,spacing*unit,5.2*unit)+along*clampf(way.dot(along),-5.*unit,16.*unit)
+	spot -= middle.rotated(Vector3.UP,goal_yaw)
+	spot = Vector3(spot.x,foot.rest.y,spot.z)
+	if begins: foot.landing = spot
+	else:
+		var commit := (1.-smoothstep(.5,.95,t))*(1.-exp(-dt*14.))
+		foot.landing = foot.landing.lerp(spot,commit)
+		foot.landing_yaw = lerp_angle(foot.landing_yaw,goal_yaw,commit)
+	# On its way it hurries and slows down like the recorded one. In a turn it takes its time.
+	var brisk := 1.-smoothstep(.4,1.2,absf(angle_difference(foot.from_yaw,foot.landing_yaw)))
+	var curve := Gait.flight("travel",t,gait)
+	# Ease out of the last few recorded samples so contact has zero slide.
+	curve = lerpf(curve,1.,smoothstep(.90,1.,t))
+	var travel := lerpf(t*t*t*(10.+t*(-15.+6.*t)),curve,brisk)
+	foot.place = foot.from.lerp(foot.landing,travel)
+	# Her feet come down almost on one line, so each passes around the other.
+	foot.place += Vector3.RIGHT.rotated(Vector3.UP,yaw)*sign_side*(.16*unit*sin(PI*t)*sin(PI*t)+Gait.flight("side_way",t,gait)*leg_length(k)*gait_share)
+	foot.yaw = lerp_angle(foot.from_yaw,foot.landing_yaw,travel)
+	if t>=1.:
+		foot.air = false
 		foot.place = foot.landing
-		swinging = -1
-		shift_time = 0.
-		shifting = -1 if closing else support
+		foot.yaw = foot.landing_yaw
+		if closing: paces_closed += 1
 
 # Feet stand at the width of the authored stance and walk closer together.
 func gait_width() -> float:
-	return absf(feet[0].rest.x-feet[1].rest.x)*lerpf(1.,.48,smoothstep(.1,.5,track_speed.length()))
+	return absf(feet[0].rest.x-feet[1].rest.x)*lerpf(1.,.24,smoothstep(.15,.8,track_speed.length())*(1.-smoothstep(.5*unit,1.6*unit,crouch)))
+
 
 # Hips, knees and arms balance as well as ankles do. This is their share, given as
 # extra ground around the sole. It is largest when she only has to stand still.
@@ -928,7 +1624,15 @@ func towards(from: Vector3, to: Vector3) -> Vector3:
 	return from+(to-from).limit_length(.3)
 
 func step_time() -> float:
-	return lerpf(.6,.48,smoothstep(.2,TOP_SPEED,track_speed.length()))
+	var normal := Gait.mix(Gait.STEP,gait)+.13*(1.-smoothstep(.2,1.1,track_speed.length()))
+	var pivot_time := lerpf(.31,lerpf(.39,.205,turn_plan.urgency),turn_plan.strength)
+	var pivot := 1.-smoothstep(.35,1.45,track_speed.length())
+	pivot = maxf(pivot,.87*turn_plan.strength*(1.-smoothstep(1.4,4.1,track_speed.length())))
+	# Keep the first recovery step short. Returning immediately to a
+	# walking cadence leaves both shoes behind the accelerating pelvis.
+	var recovery := turn_plan.drive*(1.-smoothstep(1.4,3.6,track_speed.length()))
+	var stride := lerpf(normal,pivot_time,pivot_share*pivot)
+	return lerpf(stride,minf(stride,.29),recovery)
 
 func lift_foot(i: int, urgent: bool):
 	swinging = i
@@ -1002,6 +1706,11 @@ func swing(dt: float, lead: Vector3, side: Vector3):
 	# the foot goes where the weight goes.
 	var between_feet := Geometry3D.get_closest_point_to_segment(future,base,neat)
 	var calm := (1.-smoothstep(.12,.45,speed))*(1.-smoothstep(.05,.13,future.distance_to(between_feet)))
+	# Finish a turn beside the support foot. Extrapolating the weight
+	# transfer as travel makes the last step trigger another correction.
+	if not held and halting and not homing and absf(angle_difference(turned,yaw_goal))<.2:
+		var stable := 1.-smoothstep(1.6*unit,3.*unit,lead.distance_to(between_feet))
+		calm = maxf(calm,stable)
 	spot = spot.lerp(neat,calm)
 	# One good step does most of a turn.
 	var from: float = feet[support].yaw-feet[support].loose_yaw
@@ -1010,7 +1719,10 @@ func swing(dt: float, lead: Vector3, side: Vector3):
 	# Legs do not cross and do not stretch further than they can.
 	var other := flat(feet[support].place)
 	var step_vector := spot-other
-	var lateral := clampf(step_vector.dot(side)*sign_side,1.75*unit,5.8*unit)*sign_side
+	# Only a pose may put one foot behind the other.
+	var beside := foot.loose-feet[support].loose
+	var nearest := 1.75*unit if absf(beside.z)<1.4*unit else clampf(width+beside.x*sign_side,.9*unit,1.75*unit)
+	var lateral := clampf(step_vector.dot(side)*sign_side,nearest,5.8*unit)*sign_side
 	var forward := Vector3.BACK.rotated(Vector3.UP,yaw)
 	var along := clampf(step_vector.dot(forward),-4.6*unit,6.2*unit)
 	spot = other+side*lateral+forward*along
@@ -1040,7 +1752,12 @@ func swing(dt: float, lead: Vector3, side: Vector3):
 
 # Nobody stands evenly for long.
 func idle(dt: float):
-	if not living or walking or held:
+	if pose.has("feet") and not walking and not held:
+		weight_goal = pose.get("weight",0.)
+		for i in 2:
+			feet[i].loose = pose.feet[i]*unit
+			feet[i].loose_yaw = pose.turn[i]
+	elif not living or walking or held:
 		weight_goal = 0.
 		if walking or held:
 			for foot in feet:
@@ -1062,14 +1779,55 @@ func idle(dt: float):
 
 # Directions an arm hangs in when nobody holds it.
 func arm_goal(k: int, trunk: Basis) -> Array:
+	var held_up := holding(k)
+	if held_up>=1.: return [trunk*aim[k][0],trunk*aim[k][1]]
+	var free := loose_goal(k,trunk)
+	gestures.blend(k,trunk,free)
+	if held_up<=0.: return free
+	return [free[0].slerp(trunk*aim[k][0],held_up),free[1].slerp(trunk*aim[k][1],held_up)]
+
+func loose_goal(k: int, trunk: Basis) -> Array:
 	var side := 1. if k==0 else -1.
 	if custom[k]: return [trunk*custom_dir[k][0],trunk*custom_dir[k][1]]
-	var sway := .32*stride*side*smoothstep(.05,.5,velocity.length())
+	var sway := .3*stride*side*smoothstep(.05,.7,velocity.length())
 	var alarm := .35*startle+.9*wobble
 	var drift := .025*sin(clock*.67+side*1.7)
 	var upper := Vector3(side*(.31+.5*alarm+drift),-.95,-.02-sway-.1*alarm)
 	var lower := Vector3(side*(.22+.3*alarm),-.93,.27-sway*1.1+.5*alarm+drift)
-	return [trunk*upper.normalized(),trunk*lower.normalized()]
+	var clearance := float(rig.get_meta("sleeve_clearance",0.))
+	upper.x += side*clearance
+	lower.x += side*clearance
+	# The free elbow opens for balance and sweeps back on push-off.
+	upper += Vector3(side*absf(turn_plan.bank)*1.6,0.,-.58*turn_plan.drive)
+	lower += Vector3(0.,.36*turn_plan.drive,.42*turn_plan.drive)
+	var out := [trunk*upper.normalized(),trunk*lower.normalized()]
+	var along: float = arm_share[k]
+	if along<=0.: return out
+	# On the way they swing like the recorded ones. What pushes the chest moves them too.
+	var given := trunk*upright_now.transposed()*Basis(Vector3.UP,yaw)
+	for i in 2: out[i] = (out[i] as Vector3).slerp(given*step_arms[k][i],along)
+	return out
+
+# A straight pull through the ribs can pin a wrist behind the waist.
+# Route the spring around the outside of the shoulder until it clears.
+func guide_grip(trunk: Basis, point: Vector3) -> Vector3:
+	var k: int = grip.side
+	var side := 1. if k==0 else -1.
+	var shoulder := x[SL+k]
+	var relative := trunk.transposed()*(point-shoulder)
+	var goal := trunk.transposed()*(hand-shoulder)
+	var span: float = links[8+k*3][2]+links[9+k*3][2]
+	var far := smoothstep(.52,1.05,goal.length()/span)
+	if far<=0.: return hand
+	var behind := 1.-smoothstep(-.32,.08,relative.z/span)
+	var inside := 1.-smoothstep(.08,.56,side*relative.x/span)
+	var sweep := maxf(behind*inside,1.-smoothstep(-.56,-.03,goal.z/span))
+	var caught := smoothstep(.8,3.5,pace_memory)*(1.-turn_plan.strength)
+	var guided := goal.limit_length(span*lerpf(1.54,1.09,caught))
+	guided.y -= span*.10*caught
+	guided.x = side*maxf(guided.x*side,span*lerpf(-.55,1.26,sweep))
+	guided.z = maxf(guided.z,span*lerpf(-.25,.42,behind))
+	return hand.lerp(shoulder+trunk*guided,far)
 
 func simulate(h: float):
 	for i in COUNT: last[i] = x[i]
@@ -1079,28 +1837,36 @@ func simulate(h: float):
 	var acc := PackedVector3Array()
 	acc.resize(COUNT)
 	# Trunk: the back holds itself upright and hands every reaction to the pelvis.
-	var stoop := crouch/unit*.11+.05*smoothstep(.1,.9,velocity.length())
-	var upright := facing*Basis(Vector3.RIGHT,stoop)*Basis(Vector3.UP,-.13*stride*smoothstep(.1,.6,velocity.length()))*Basis(Vector3.BACK,-.035*weight)
+	var held_back := facing*Basis.from_euler(bearing)*Basis(Vector3.RIGHT,crouch/unit*.11)
+	var tilted := Basis(Vector3.BACK,-.035*weight)
+	var upright := held_back*Basis(step_chest)*tilted
+	upright_now = upright
 	var firm := 1.+.45*bracing
-	muscle(acc,C,P,x[P]+upright*r[C],23.*firm,.95)
+	muscle(acc,C,P,x[P]+held_back*Basis(step_hips.slerp(step_chest,.5))*tilted*r[C],23.*firm,.95)
 	var bend := Basis(trunk.get_rotation_quaternion().slerp(upright.get_rotation_quaternion(),.55))
 	muscle(acc,N,C,x[C]+bend*(r[N]-r[C]),34.*firm,.9)
-	muscle(acc,H,N,x[N]+bend*(r[H]-r[N]),23.*firm,.9)
-	for k in 2: muscle(acc,SL+k,N,x[N]+bend*(r[SL+k]-r[N]),32.*firm,.9)
+	muscle(acc,H,N,x[N]+bend*Basis(step_chest.inverse()*step_head)*(r[H]-r[N]),23.*firm,.9)
+	for k in 2: muscle(acc,SL+k,N,x[N]+bend*(r[SL+k]-r[N])+facing*step_shoulders[k],32.*firm,.9)
 	# Arms: loose pendulums with a little will of their own.
 	for k in 2:
 		var dirs := arm_goal(k,Basis(trunk.get_rotation_quaternion().slerp(upright.get_rotation_quaternion(),.35)))
 		var will: float = tone[k]
-		var strength := (14. if custom[k] else 6.6*firm)*will
+		var held_up := holding(k)
+		var strength := lerpf(14. if custom[k] else (6.6+7.*arm_share[k])*firm,16.,held_up)*will
+		strength += 7.*gestures.arms[k]*(1.-held_up)
 		if not custom[k]:
-			for i in [EL+k,WL+k,TL+k]: acc[i] += Vector3.DOWN*G*lerpf(.55,.4,will)
-		if not custom[k]:
+			for i in [EL+k,WL+k,TL+k]: acc[i] += Vector3.DOWN*G*lerpf(.55,.4,will)*(1.-held_up)*(1.-arm_share[k])
+		if not custom[k] and held_up<=0. and arm_share[k]<.5:
 			dirs[0] = lower_arm(x[EL+k]-x[SL+k],dirs[0],trunk,1. if k==0 else -1.)
 			dirs[1] = lower_arm(x[WL+k]-x[EL+k],dirs[1],trunk,1. if k==0 else -1.)
 		muscle(acc,EL+k,SL+k,x[SL+k]+dirs[0]*links[8+k*3][2],strength,.85)
 		muscle(acc,WL+k,EL+k,x[EL+k]+dirs[1]*links[9+k*3][2],strength,.85)
 		var forearm := (x[WL+k]-x[EL+k]).normalized()
-		muscle(acc,TL+k,WL+k,x[WL+k]+(forearm+Vector3.DOWN*.22).normalized()*links[10+k*3][2],21.,.9)
+		# On the way the free hand opens a little to the side, like a small wing.
+		var palm := (forearm+Vector3.DOWN*.22+facing.x*(.3 if k==0 else -.3)*smoothstep(.2,.9,velocity.length())).normalized()
+		if arm_share[k]>0.: palm = palm.slerp(between(facing*step_arms[k][1],forearm)*(facing*step_arms[k][2]),arm_share[k])
+		if held_up>0.: palm = palm.slerp((trunk*(palms[k]*Vector3(1. if k==0 else -1.,1.,1.))).normalized(),held_up)
+		muscle(acc,TL+k,WL+k,x[WL+k]+palm*links[10+k*3][2],21.,.9)
 	# The user's hand: a spring with limited strength, never a constraint.
 	force = Vector3.ZERO
 	if held and held_foot<0:
@@ -1109,8 +1875,12 @@ func simulate(h: float):
 		var speed := v[grip.a].lerp(v[grip.b],grip.t)
 		var stiff := 9. if arm else 13.
 		var damp := .85 if arm else 2.1
-		force = (hand-point)*stiff-speed*damp
-		force = force.limit_length(2.1 if arm else 2.7)
+		var target := hand
+		if walking and arm and turn_plan.enabled:
+			target = guide_grip(trunk,point)
+			speed -= track_speed
+		force = (target-point)*stiff-speed*damp
+		force = force.limit_length((2.1 if arm else 2.7)+1.6*turn_plan.flick)
 		acc[grip.a] += force*(1.-grip.t)/MASS[grip.a]
 		acc[grip.b] += force*grip.t/MASS[grip.b]
 		var lever: Vector3 = grip_frame()*grip.off
@@ -1123,31 +1893,28 @@ func simulate(h: float):
 	head_twist = clampf(head_twist+head_spin*h,-1.,1.)
 	# Ground: pressure may only act under the soles that stand.
 	# She leans against the pull. How fast she follows it is her own decision.
-	if walking:
-		# On the way her steps are even: the legs push where the track leads.
-		var plan := track+facing.x*sway-poise()
-		var drive := (plan.limit_length(.15)*110.+(track_speed+facing.x*sway_speed-flat(com_speed))*21.).limit_length(26.)
-		# The standing leg holds her back before she would have to fall into the next step.
-		var faster := flat(com_speed).dot(track_speed.normalized())-track_speed.length()*.6
-		drive -= track_speed.normalized()*outrun*clampf(faster,0.,.8)*16.
-		acc[P] += drive*.45*.945/MASS[P]
-		for i in COUNT: acc[i] += drive*.55
-	else:
+	if not walking:
 		var lead := falling_point()+flat(force)/(omega*omega)
 		pressure = inside(soles,anchor+(lead-reference)*2.1)
 		acc[P] += omega*omega*(poise()-pressure)/MASS[P]*.945
 	# Legs carry the pelvis at the height the feet allow.
 	var level: float = rest_pos[pelvis].y-crouch+rise-height_drop
-	acc[P].y += (level-x[P].y)*(1400. if walking else 420.)-v[P].y*(70. if walking else 34.)-force.y*.8/MASS[P]
+	acc[P].y += (level-x[P].y)*420.-v[P].y*34.-force.y*.8/MASS[P]
 	# Pelvis and shoulders wind up against each other.
 	twist = angle_difference(yaw,atan2(trunk.z.x,trunk.z.z))
 	var ankle_yaw := lerp_angle(feet[0].yaw-feet[0].loose_yaw,feet[1].yaw-feet[1].loose_yaw,.5)
-	# Hips cannot turn further than the planted feet allow.
-	var room := 1. if walking else .65
-	var aim := ankle_yaw+clampf(angle_difference(ankle_yaw,yaw_goal),-room,room)
+	# Hips cannot turn further than the planted feet allow. On the way the feet follow them.
+	var turn_left := angle_difference(ankle_yaw,yaw_goal)
+	if walking and absf(turn_left)>2.5 and turn_left*turning<0.: turn_left += TAU*signf(turning)
+	var far_turn := 1.15 if walking else .65
+	var aim := ankle_yaw+clampf(turn_left,-far_turn,far_turn)
 	var limit := clampf(angle_difference(yaw,aim),-.9,.9)
-	yaw_speed += (limit*(60. if walking else 24.)+twist*(12. if walking else 26.)-yaw_speed*12.5+clampf(angle_difference(yaw,ankle_yaw),-1.,1.)*(2. if walking else 9.))*h
-	yaw_speed = clampf(yaw_speed,-3.2,3.2)
+	if walking and turn_plan.phase!=Turn.Phase.TRAVEL:
+		yaw_speed = turn_plan.rotate(yaw_speed,limit,h)
+	elif walking: yaw_speed += (limit*42.-yaw_speed*13.)*h
+	else: yaw_speed += (limit*24.+twist*26.-yaw_speed*12.5+clampf(angle_difference(yaw,ankle_yaw),-1.,1.)*9.)*h
+	var turn_limit := 3.4+4.5*turn_plan.urgency*turn_plan.strength
+	yaw_speed = clampf(yaw_speed,-turn_limit,turn_limit)
 	yaw += yaw_speed*h
 	var momentum := Vector3.ZERO
 	for i in COUNT:
@@ -1171,8 +1938,28 @@ func simulate(h: float):
 		v[i] = ((x[i]-last[i])/h).limit_length(9.)
 		momentum -= v[i]*MASS[i]
 	for i in COUNT: v[i] += momentum/.945
+	if walking: glide(h)
 
 # A spine bends, it does not fold.
+# On the way the hips are not pushed around by springs: they are led along their line.
+# Whatever hangs on them follows, and nothing that hangs on them can shake them.
+func glide(h: float):
+	var part := minf(1.,glide_time+h/frame_time)-glide_time
+	glide_time += part
+	# The recorded motion moves everything directly. The springs only have to answer for
+	# what a hand or a bump adds to it, so nothing of it is lost or arrives late.
+	var facing := Basis(Vector3.UP,yaw)
+	for i in range(C,COUNT):
+		var motion := arm_motion[i] if i>=EL else shape[i]-shape_last[i]
+		x[i] += facing*motion*part
+	var goal := carry_last.lerp(carry,glide_time)
+	var e := exp(-9.*h)
+	var b := carry_gap_speed+carry_gap*9.
+	carry_gap = (carry_gap+b*h)*e
+	carry_gap_speed = (carry_gap_speed-b*9.*h)*e
+	x[P] = goal+carry_gap
+	v[P] = ((x[P]-last[P]-facing*(shape[P]-shape_last[P])*part)/h).limit_length(9.)
+
 func back_limits():
 	# Shoulders turn about forty degrees against the hips, then the feet must help.
 	var across := flat(x[SL]-x[SR])
@@ -1226,7 +2013,18 @@ func join(a: int, b: int, length: float, stiffness: float):
 # below when the hand comes up to the face.
 func elbow_way(facing: Basis, side: float, axis: Vector3, reach: float) -> Vector3:
 	var folded := smoothstep(-.25,.45,axis.y)*(1.-smoothstep(.62,.92,reach))
-	return (facing*Vector3(side*.55,-.62,lerpf(-.75,.55,folded))).slide(axis).normalized()
+	var way := (facing*Vector3(side*.55,-.62,lerpf(-.75,.55,folded))).slide(axis).normalized()
+	var k := 0 if side>0. else 1
+	if arm_share[k]>0.:
+		# A swinging elbow points where the recorded one does.
+		var bent: Vector3 = step_arms[k][0]*links[8+k*3][2]
+		var there := (Basis(Vector3.UP,yaw)*bent.slide((bent+step_arms[k][1]*links[9+k*3][2]).normalized())).slide(axis)
+		if there.length()>.01 and there.normalized().dot(way)>-.99: way = way.slerp(there.normalized(),arm_share[k]).normalized()
+	var held_up := holding(k)
+	if held_up<=0.: return way
+	var asked: Vector3 = (facing*(elbows[k]*Vector3(side,1.,1.))).slide(axis).normalized()
+	if asked.is_zero_approx() or asked.dot(way)<-.99: return asked if held_up>.5 else way
+	return way.slerp(asked,held_up)
 
 func arm_limits(facing: Basis):
 	for k in 2:
@@ -1257,7 +2055,7 @@ func arm_limits(facing: Basis):
 		last[EL+k] += guide*.9
 		# Shoulder range: an upper arm cannot fold far behind the back.
 		var upper: Vector3 = facing.transposed()*(x[EL+k]-s)/a
-		var back := -.62-upper.z
+		var back: float = -.62-.3*arm_share[k]-upper.z
 		var most := .05*unit
 		if back>0.:
 			# The joint is at its end: elbow and hand go no further, the body turns instead.
@@ -1273,8 +2071,9 @@ func arm_limits(facing: Basis):
 		var forearm := (x[WL+k]-x[EL+k]).normalized()
 		var palm := x[TL+k]-x[WL+k]
 		var bent := forearm.angle_to(palm)
-		if bent>.9:
-			var straight := forearm.slerp(palm.normalized(),.9/bent)*palm.length()
+		var most_bent := lerpf(.9,1.25,holding(k))
+		if bent>most_bent:
+			var straight := forearm.slerp(palm.normalized(),most_bent/bent)*palm.length()
 			x[TL+k] += (straight-palm)*.5
 
 func collide():
@@ -1308,8 +2107,9 @@ func press_out(a: int, b: int, first: float, radius: float):
 		# What the arm presses against gives way a little.
 		x[s[3]] -= out*lerpf(MASS[a],MASS[b],t)/MASS[s[3]]
 	# Fingers reach further than the palm that is simulated.
+	var free_swing: float = arm_share[(b-SL)%2] if b>=SL else 0.
 	for t in ([.5,1.,1.5] if b>=TL else [.5,1.]):
-		var cloth := skirt_push(x[a].lerp(x[b],t),radius)*.6
+		var cloth := skirt_push(x[a].lerp(x[b],t),radius)*.6*(1.-free_swing)
 		if cloth==Vector3.ZERO: continue
 		x[P] -= cloth*lerpf(MASS[a],MASS[b],t)/MASS[P]
 		shove(a,b,t,cloth)
@@ -1363,11 +2163,10 @@ func between(a: Vector3, b: Vector3) -> Quaternion:
 
 func apply():
 	var facing := Quaternion(Vector3.UP,yaw)
-	var speed := smoothstep(.05,.6,velocity.length())
-	var support := 0. if swinging<0 else (-1. if swinging==0 else 1.)
-	var arc := 0. if swinging<0 else sin(PI*progress)
 	model.rotation.y = yaw
-	var hips := facing*Quaternion(Vector3.UP,.15*stride*speed)*Quaternion(Vector3.BACK,.05*weight+.07*support*arc*speed)*Quaternion(Vector3.RIGHT,crouch/unit*.05)
+	var hips := facing*Quaternion.from_euler(hip_pose)*step_hips*Quaternion(Vector3.BACK,.05*weight)*Quaternion(Vector3.RIGHT,crouch/unit*.05)
+	# A stride is even by itself, there is little to smooth. Standing there is more.
+	var quick := lerpf(1.,2.4,gait_share)
 	orient(pelvis,hips)
 	model.position += x[P]-at(pelvis)
 	# Spread the bend over the whole back.
@@ -1375,14 +2174,20 @@ func apply():
 	var lean := between(facing*(r[C]-r[P]),x[C]-x[P])*facing
 	for i in spine.size():
 		var t := float(i)/spine.size()
-		orient(spine[i],hips.slerp(lean,.8).slerp(trunk,t*.75))
-	orient(chest,trunk)
+		settle(spine[i],hips.slerp(lean,.8).slerp(trunk,t*.75),40.*quick)
+	settle(chest,trunk,40.*quick)
 	# Neck and head carry only what the touch did to them. Attention is added later.
-	var nod := between(trunk*(r[H]-r[N]),x[H]-x[N])
-	var turn := Quaternion(Vector3.UP,head_twist)
+	var above := trunk*step_chest.inverse()*step_head
+	var nod := between(above*(r[H]-r[N]),x[H]-x[N])
+	var turn := Quaternion(Vector3.UP,head_twist)*facing*Quaternion.from_euler(nod_pose)*facing.inverse()
+	# Keep the gaze above the next footfall. The torso can bank much more
+	# than the head, even on rigs without a facial animation modifier.
+	var gaze := facing*Quaternion.from_euler(Vector3(.07,turn_plan.lead,.12*turn_plan.bank))
+	var balanced := (turn*nod*above).slerp(gaze,.82*head_balance)
 	if neck>=0:
-		orient(neck,Quaternion.IDENTITY.slerp(turn,.4)*Quaternion.IDENTITY.slerp(nod,.55)*trunk)
-	orient(head,turn*nod*trunk)
+		var neck_goal := Quaternion.IDENTITY.slerp(turn,.4)*Quaternion.IDENTITY.slerp(nod,.55)*trunk.slerp(above,.5)
+		settle(neck,neck_goal.slerp(trunk.slerp(balanced,.55),head_balance),34.*quick)
+	settle(head,balanced,34.*quick)
 	for k in 2: pose_arm(k,trunk)
 	pose_legs(hips)
 	for a in appends:
@@ -1393,7 +2198,43 @@ func apply():
 		rig.set_bone_pose_rotation(a[0],rig.get_bone_rest(a[0]).basis.get_rotation_quaternion()*Quaternion(Vector3(source.x,source.y,source.z).normalized(),angle*a[2]))
 		modified[a[0]] = true
 
+# The elbow keeps its direction and turns towards a new one, slowly while the arm is
+# straight. Without a memory the forearm would spin whenever the arm stretches out.
+func steady_bend(k: int, facing: Basis, axis: Vector3, goal: Vector3, pole: Vector3, clear: float) -> Vector3:
+	if bend_way[k]==Vector3.ZERO: bend_way[k] = facing.transposed()*goal
+	var now: Vector3 = (facing*bend_way[k]).slide(axis)
+	now = goal if now.length()<.05 else now.normalized()
+	var angle := now.signed_angle_to(goal,axis)
+	# The long way around may lead through the direction an elbow never points to.
+	if absf(angle)>2.4 and now.dot(pole)<0.: angle = now.signed_angle_to(pole,axis)
+	var rate := lerpf(lerpf(4.,20.,clear),70.,arm_share[k])
+	now = now.rotated(axis,clampf(angle*(1.-exp(-frame_time*rate)),-lerpf(7.,20.,arm_share[k])*frame_time,lerpf(7.,20.,arm_share[k])*frame_time))
+	bend_way[k] = facing.transposed()*now
+	return now
+
+# Draws a joint through a soft spring in her own frame: it follows closely and can
+# neither jump nor shake.
+func settle(i: int, turn: Quaternion, rate: float):
+	var facing := Quaternion(Vector3.UP,yaw)
+	var goal := (facing.inverse()*turn).normalized()
+	if not eased.has(i): eased[i] = [goal,Vector3.ZERO]
+	var state: Array = eased[i]
+	var gap: Quaternion = state[0]*goal.inverse()
+	if gap.w<0.: gap = -gap
+	var angle := gap.get_angle()
+	var off := gap.get_axis()*angle if angle>.00001 else Vector3.ZERO
+	var b: Vector3 = state[1]+off*rate
+	var e := exp(-rate*frame_time)
+	off = (off+b*frame_time)*e
+	state[1] = (state[1]-b*rate*frame_time)*e
+	angle = off.length()
+	state[0] = ((Quaternion(off/angle,angle) if angle>.00001 else Quaternion.IDENTITY)*goal).normalized()
+	orient(i,(facing*state[0]).normalized())
+
 func pose_arm(k: int, trunk: Quaternion):
+	var mine: bool = held and grip.side==k and held_foot<0
+	arm_rate[k] = lerpf(arm_rate[k],42. if mine else 30.,1.-exp(-frame_time*6.))
+	var rate: float = lerpf(arm_rate[k],96.,arm_share[k])
 	var arm := arms[k]
 	var side := 1. if k==0 else -1.
 	var collar: int = clavicles[k]
@@ -1403,7 +2244,7 @@ func pose_arm(k: int, trunk: Quaternion):
 		var lift := between(trunk*(r[SL+k]-root),x[SL+k]-joint)
 		# A raised arm takes the shoulder with it.
 		var up := smoothstep(-.1,.95,(x[EL+k]-x[SL+k]).normalized().y)*.3
-		orient(collar,(trunk*Quaternion(Vector3.BACK,side*up)*trunk.inverse())*Quaternion.IDENTITY.slerp(lift,.8)*trunk)
+		settle(collar,(trunk*Quaternion(Vector3.UP,-side*shrug[k].y)*Quaternion(Vector3.BACK,side*(up+shrug[k].x))*trunk.inverse())*Quaternion.IDENTITY.slerp(lift,.8)*trunk,rate)
 	# The drawn joints follow the simulated wrist exactly.
 	var s := at(arm.x)
 	var a: float = links[8+k*3][2]
@@ -1415,10 +2256,13 @@ func pose_arm(k: int, trunk: Quaternion):
 	var bend := (x[EL+k]-s).slide(axis)
 	var facing := Basis(Vector3.UP,yaw)
 	var pole := elbow_way(facing,side,axis,length/(a+b))
+	# How much the elbow says about its direction. A straight arm says nothing.
+	var clear := clampf(bend.length()/(.9*unit),0.,1.)
 	bend = (bend+pole*.12*unit).normalized()
 	# The hinge of an elbow has one direction. Whatever happens, it never folds backwards.
 	var off := bend.angle_to(pole)
 	if off>.8: bend = pole.slerp(bend,(.8+.25*(1.-exp(-(off-.8)*2.)))/off).slide(axis).normalized()
+	bend = steady_bend(k,facing,axis,bend,pole,clear)
 	var elbow := axis*along+bend*sqrt(maxf(0.,a*a-along*along))
 	var upper := elbow.normalized()
 	var lower := (axis*length-elbow).normalized()
@@ -1432,23 +2276,139 @@ func pose_arm(k: int, trunk: Quaternion):
 	var bone: int = twists[k][0]
 	var fold := between(upper,lower)
 	if bone>=0:
-		orient(arm.x,Quaternion(upper,spin*.25)*swing_turn)
-		orient(bone,Quaternion(upper,spin)*swing_turn)
-	else: orient(arm.x,Quaternion(upper,spin)*swing_turn)
+		# The shoulder takes a quarter of it. Half a turn to the left and to the right are the
+		# same place, so there it takes nothing.
+		settle(arm.x,Quaternion(upper,spin*.25*(1.-smoothstep(1.4,PI,absf(spin))))*swing_turn,rate)
+		settle(bone,Quaternion(upper,spin)*swing_turn,rate)
+	else: settle(arm.x,Quaternion(upper,spin)*swing_turn,rate)
 	var full := fold*Quaternion(upper,spin)*swing_turn
 	# Straight from the rest pose the forearm is not exactly in line with the upper arm.
 	full = between(full*(r[WL+k]-r[EL+k]).normalized(),lower)*full
-	orient(arm.y,full)
+	settle(arm.y,full,rate)
 	# The palm turns towards the body when the arm hangs.
 	var raised := smoothstep(-.8,.2,lower.y)
-	roll[k] = lerpf(roll[k],side*-.35*(1.-raised),.12)
+	var turned := side*-.35*(1.-raised)
+	if hold[k]>0.: turned = lerpf(turned,side*float(grips[k].roll),holding(k))
+	roll[k] = lerpf(roll[k],turned,1.-exp(-frame_time*7.5))
 	var wrist_turn := Quaternion(lower,roll[k])*full
-	if twists[k][1]>=0: orient(twists[k][1],wrist_turn)
+	if twists[k][1]>=0: settle(twists[k][1],wrist_turn,rate)
 	var tip := (x[TL+k]-x[WL+k]).normalized()
 	var drop := between(lower,tip)
-	orient(arm.z,Quaternion.IDENTITY.slerp(drop,.85)*wrist_turn)
+	settle(arm.z,Quaternion.IDENTITY.slerp(drop,.85)*wrist_turn,rate*.8)
+
+# Slow feet stay down longer. The curves are stretched so that they still leave the floor
+# when the foot does.
+func gait_moment(p: float) -> float:
+	var stand := stand_share()
+	var near := sin(PI*.5*p/stand) if p<stand else cos(PI*.5*(p-stand)/(1.-stand))
+	return p-(stand-Gait.value("stand",gait))*near*near
+
+# In the air her ankle takes the recorded way. The shoe only has to clear the floor.
+func ankle_for(goal: Vector3, pitch: float, heading: Quaternion, event: float, level: float) -> Vector3:
+	var ankle := goal_for(goal,pitch,heading)
+	var free_way := smoothstep(-.22,.12,event)*(1.-smoothstep(.85,1.,event))*gait_share*onward
+	if free_way<=0.: return ankle
+	var flown := goal+heading*Vector3(0.,Gait.foot_sample("roll_y",event,gait),Gait.foot_sample("roll_z",event,gait))*leg_length(0)
+	var low := flown.y+Vector3(0.,ball.x,ball.y).rotated(Vector3.RIGHT,pitch).y-(level+ball.x)
+	return ankle.lerp(flown+Vector3.UP*.5*(sqrt(low*low+.0016)-low),free_way)
+
+# Legs of a walk. Phase and speed say everything, so a knee has no reason to tremble.
+func pose_gait(hips: Quaternion):
+	var facing := Quaternion(Vector3.UP,yaw)
+	for k in 2:
+		var leg := legs[k]
+		var foot := feet[k]
+		var heading := Quaternion(Vector3.UP,foot.yaw)
+		# Steps to the side or backwards do not roll over the toes.
+		var event := foot.event
+		var pitch := Gait.foot_sample("pitch",event,gait)*gait_share*onward
+		var lift := maxf(0.,Gait.foot_sample("lift",event,gait)) if foot.air else 0.
+		# Keep the toe low as the stride changes from a lateral step into
+		# a run. A running heel recovery this early pulls the knee up twice.
+		lift *= 1.-.48*foot.redirect
+		var goal := foot.place+Vector3.UP*lift*leg_length(k)*lerpf(.6,1.,gait_share)
+		if foot.slip.x==INF:
+			foot.slip = foot.seen-goal
+			foot.slip_speed = foot.seen_speed
+			foot.slip_pitch = foot.seen_pitch-pitch
+		var fade := exp(-14.*frame_time)
+		var pace := foot.slip_speed+foot.slip*14.
+		foot.slip = (foot.slip+pace*frame_time)*fade
+		foot.slip_speed = (foot.slip_speed-pace*14.*frame_time)*fade
+		foot.slip_pitch *= fade
+		goal += foot.slip
+		pitch += foot.slip_pitch
+		foot.seen_speed = (goal-foot.seen)/maxf(.001,frame_time)
+		foot.seen = goal
+		foot.seen_pitch = pitch
+		foot.lift = goal.y-foot.rest.y
+		orient(leg.x,hips)
+		var hip := at(leg.x)
+		var a: float = rest_pos[leg.x].distance_to(rest_pos[leg.y])
+		var b: float = rest_pos[leg.y].distance_to(rest_pos[leg.z])
+		var target := ankle_for(goal,pitch,heading,event,foot.rest.y)
+		# Apply one continuous filter to the shoe after rolling over heel/toe.
+		# This also covers a reversal midway through an airborne step.
+		if not foot.tracking:
+			foot.ankle = target
+			foot.ankle_speed = foot.seen_speed
+			foot.tracking = true
+		var rate := lerpf(65.,92.,running())
+		# The body moves almost ten centimetres in one filter interval at
+		# sprint speed. Carry the airborne shoe along, never a planted one.
+		var transport := smoothstep(-.24,.18,event)*(1.-smoothstep(.70,1.,event))
+		var drift_distance := maxf(0.,2./rate-frame_time*.5)
+		target += track_speed*transport*drift_distance
+		var gap := foot.ankle-target
+		var drift := foot.ankle_speed+gap*rate
+		var decay := exp(-rate*frame_time)
+		foot.ankle = target+(gap+drift*frame_time)*decay
+		foot.ankle_speed = (foot.ankle_speed-drift*rate*frame_time)*decay
+		var span := foot.ankle-hip
+		# Close to its full length a leg gives in softly instead of snapping straight.
+		var length := clampf(span.length(),absf(a-b)+.01,(a+b)*foot.reach)
+		# During acceleration the trailing leg can reach full extension just
+		# as the heel comes up. Start flexing before the IK singularity.
+		var recovery := smoothstep(-.06,.16,event)*(1.-smoothstep(.38,.68,event))
+		var onset := .982-.024*running()-.058*recovery
+		length = lerpf(length,give_in(span.length(),a,b,onset),legs_share)
+		var axis := span.normalized()
+		var along := (length*length+a*a-b*b)/(2.*length)
+		var out := Vector3(knee_turn(k),0.,1.)
+		var knee_yaw := yaw+clampf(angle_difference(yaw,foot.yaw),-1.2,1.2)*lerpf(.6,.4,legs_share)
+		var pole := (Quaternion(Vector3.UP,knee_yaw)*out).slide(axis).normalized()
+		# The knee points where the recorded one did.
+		var bent := Gait.knee(event,gait)
+		var aside := clampf(bent.x/(Vector2(bent.y,bent.z).length()+.03),-.5,.5)*gait_share*onward*(1.-smoothstep(.4*unit,2.2*unit,crouch))
+		pole = (pole+facing*Vector3.RIGHT*(aside if k==0 else -aside)).slide(axis).normalized()
+		var knee := axis*along+pole*sqrt(maxf(0.,a*a-along*along))
+		var thigh := between(hips*(rest_pos[leg.y]-rest_pos[leg.x]),knee)*hips
+		orient(leg.x,thigh)
+		var shin := between(thigh*(rest_pos[leg.z]-rest_pos[leg.y]),axis*length-knee)*thigh
+		orient(leg.y,shin)
+		orient(leg.z,heading*Quaternion(Vector3.RIGHT,pitch))
+		# The toes stay flat until the foot leaves, then they follow it.
+		var free := smoothstep(-.12,.15,event)*(1.-smoothstep(.86,1.,event))
+		foot.toe = lerpf(minf(0.,pitch),pitch*.8,free)
+		if toes[k]>=0: orient(toes[k],heading*Quaternion(Vector3.RIGHT,foot.toe))
+	fresh_feet = false
+
+func give_in(span: float, a: float, b: float, onset := .982) -> float:
+	var soft := (a+b)*onset
+	var reserve := (a+b)*(.9975-onset)
+	var length := maxf(span,absf(a-b)+.01)
+	return length if length<soft else soft+reserve*(1.-exp(-(length-soft)/reserve))
+
+# Knees that bend deeply come together.
+func knee_turn(k: int) -> float:
+	var deep := smoothstep(.4*unit,2.2*unit,crouch)
+	return lerpf(.05-.2*deep-knees_in[k],-.01-.14*deep,legs_share)*(1. if k==0 else -1.)
 
 func pose_legs(hips: Quaternion):
+	legs_share = lerpf(legs_share,float(walking),1.-exp(-frame_time*7.))
+	if walking:
+		pose_gait(hips)
+		return
 	var facing := Quaternion(Vector3.UP,yaw)
 	var needed := 0.
 	# How far the pelvis is from the height it would have without any drop.
@@ -1464,6 +2424,15 @@ func pose_legs(hips: Quaternion):
 		var heading := Quaternion(Vector3.UP,foot.yaw)
 		var goal := foot.place+Vector3.UP*foot.lift
 		var pitch := foot.pitch
+		# What is drawn follows the plan through a soft spring. Whatever changes in the
+		# middle of a step, the foot goes there and does not jump.
+		if fresh_feet: foot.seen = goal
+		var gap := foot.seen-goal
+		var pace := foot.seen_speed+gap*FOOT_RATE
+		var fade := exp(-FOOT_RATE*frame_time)
+		foot.seen = goal+(gap+pace*frame_time)*fade
+		foot.seen_speed = (foot.seen_speed-pace*FOOT_RATE*frame_time)*fade
+		goal = foot.seen
 		# The heel peels off when the leg gets too long, the toes stay down.
 		var planted: bool = swinging!=k and held_foot!=k
 		if planted:
@@ -1478,14 +2447,17 @@ func pose_legs(hips: Quaternion):
 					if hip.distance_to(goal_for(goal,middle,heading))>full: want = middle
 					else: high = middle
 			# In a walk the heel starts to rise early, long before the leg runs out.
-			var early := .8*smoothstep(.13,.42,trail)*smoothstep(.08,.4,velocity.length())
-			want = maxf(want,early)
+			var early := .9*smoothstep(.1,.4,trail)*smoothstep(.08,.4,velocity.length())
+			want = maxf(maxf(want,early),maxf(heel[k],minf(1.,tiptoe*2.)))
 			foot.peel_speed += ((want-foot.peel)*900.-foot.peel_speed*56.)*frame_time
 			foot.peel_speed = clampf(foot.peel_speed,-7.,7.)
 			foot.peel = clampf(foot.peel+foot.peel_speed*frame_time,-.3,1.)
 			pitch = foot.peel
+		if fresh_feet: foot.seen_pitch = pitch
+		foot.seen_pitch = lerpf(foot.seen_pitch,pitch,1.-exp(-frame_time*34.))
+		pitch = foot.seen_pitch
 		# Pelvis height at which this leg reaches the floor without tiptoeing.
-		var care := 1. if planted else (smoothstep(.55 if walking else .25,.95,progress) if held_foot!=k else 0.)
+		var care := 1. if planted else (smoothstep(.25,.95,progress) if held_foot!=k else 0.)
 		if care>0.:
 			var stand := foot.place if planted else foot.landing
 			var ankle := goal_for(stand,minf(pitch,.9) if planted else 0.,heading)
@@ -1499,12 +2471,13 @@ func pose_legs(hips: Quaternion):
 		var length := clampf(span.length(),absf(a-b)+.01,(a+b)*foot.reach)
 		if not planted and held_foot!=k:
 			# A stretched leg starts to bend softly, or the knee would snap forward.
-			var soft := (a+b)*.94
-			if length>soft: length = lerpf(length,soft+(a+b)*.05*(1.-exp(-(length-soft)/((a+b)*.05))),smoothstep(0.,.2,progress)*(1.-smoothstep(.75,1.,progress)))
+			var soft := (a+b)*.955
+			if length>soft: length = lerpf(length,soft+(a+b)*.036*(1.-exp(-(length-soft)/((a+b)*.036))),smoothstep(0.,.2,progress)*(1.-smoothstep(.75,1.,progress)))
+		length = lerpf(length,give_in(span.length(),a,b),legs_share)
 		var axis := span.normalized()
 		var along := (length*length+a*a-b*b)/(2.*length)
-		var out := Vector3((.05 if k==0 else -.05),0.,1.)
-		var pole := (facing.slerp(heading,.6)*out).slide(axis).normalized()
+		var out := Vector3(knee_turn(k),0.,1.)
+		var pole := (facing.slerp(heading,lerpf(.6,.4,legs_share))*out).slide(axis).normalized()
 		var knee := axis*along+pole*sqrt(maxf(0.,a*a-along*along))
 		var thigh := between(hips*(rest_pos[leg.y]-rest_pos[leg.x]),knee)*hips
 		orient(leg.x,thigh)
@@ -1515,10 +2488,11 @@ func pose_legs(hips: Quaternion):
 		if toes[k]>=0:
 			foot.toe = lerpf(foot.toe,minf(0.,pitch) if planted else pitch*.6,1.-exp(-frame_time*16.))
 			orient(toes[k],heading*Quaternion(Vector3.RIGHT,foot.toe))
+	fresh_feet = false
 	# Only what the heels cannot cover lowers the pelvis.
-	height_drop = lerpf(height_drop,clampf(needed,0.,1.15*unit),1.-exp(-frame_time*(30. if walking else 16.)))
+	height_drop = lerpf(height_drop,clampf(needed,0.,1.15*unit),1.-exp(-frame_time*16.))
 
 # Ankle of a foot that rolls over its ball or, landing, over its heel.
 func goal_for(goal: Vector3, pitch: float, heading: Quaternion) -> Vector3:
-	var pivot := Vector3(0.,ball.x,ball.y if pitch>0. else sole[0])
+	var pivot := Vector3(0.,ball.x,lerpf(sole[0],ball.y,smoothstep(-.12,.12,pitch)))
 	return goal+heading*(pivot-pivot.rotated(Vector3.RIGHT,pitch))

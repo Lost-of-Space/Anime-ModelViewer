@@ -13,6 +13,7 @@ var feet: Array[Vector3] = []
 var rest: Array[Vector3] = []
 var pivot := Vector3(0.,-.16,.162)
 const LIMIT := Vector3(1.75,0.,1.25)
+var bounds := LIMIT # how far from the middle she may walk
 var rig: Skeleton3D
 var model: Node3D
 var home := Vector3.ZERO
@@ -142,6 +143,16 @@ func recenter():
 	returning = true
 	following = false
 
+func fence(on: bool):
+	bounds = LIMIT if on else Vector3(INF,0.,INF)
+
+func shift(by: Vector3):
+	offset += by
+	from += by
+	landing += by
+	for i in feet.size(): feet[i] += by
+	model.position += by
+
 # A light touch moves the body before the character decides anything.
 func nudge(camera: Camera3D, touch, amount: float):
 	var push := -camera.global_basis.z.slide(Vector3.UP).normalized()
@@ -211,7 +222,7 @@ func walk(dt: float, drive: Vector3):
 	acceleration = acceleration.lerp((velocity-old_velocity)/maxf(dt,.0001),1.-exp(-dt*14.))
 	if acceleration.length()<.01: acceleration = Vector3.ZERO
 	if desired.is_zero_approx() and velocity.length()<.01: velocity = Vector3.ZERO
-	offset = (offset+velocity*dt).clamp(-LIMIT,LIMIT)
+	offset = (offset+velocity*dt).clamp(-bounds,bounds)
 	var speed := velocity.length()
 	var amount := smoothstep(.015,.82,speed)
 	# Turn into the walk. Afterwards stay put for a moment before facing front.
@@ -248,7 +259,7 @@ func walk(dt: float, drive: Vector3):
 		var t := progress
 		# Land ahead of the hips, so half of each stride falls behind them.
 		var ahead := hips.value.slide(Vector3.UP)*amount
-		var prediction := (offset+ahead+velocity*duration*(1.5-t)).clamp(-LIMIT,LIMIT)
+		var prediction := (offset+ahead+velocity*duration*(1.5-t)).clamp(-bounds,bounds)
 		var angle := lerpf(yaw,heading,.38)
 		var goal := stance(lead,prediction,angle)
 		angle += float(loose_yaw[lead])
@@ -409,7 +420,7 @@ func step(camera: Camera3D, touch, dt: float, origin: Array[Quaternion], angles:
 				following = true
 			if following:
 				drive = (excess-excess.limit_length(.028))*3.4*(1.-.45*startle)
-		drive = ((offset+drive*.19).clamp(-LIMIT,LIMIT)-offset)/.19
+		drive = ((offset+drive*.19).clamp(-bounds,bounds)-offset)/.19
 		tip = lerpf(tip,rise*(1.-smoothstep(.02,.32,velocity.length())),1.-exp(-dt*12.))
 		if tip<.0002: tip = 0.
 		walk(dt,drive)

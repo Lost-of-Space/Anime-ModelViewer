@@ -106,6 +106,9 @@ func record_model(path: String):
 	recent.erase(path)
 	recent.push_front(path)
 	if recent.size() > LIMIT: recent.pop_back()
+	save_history()
+
+func save_history():
 	var file := FileAccess.open(history_path,FileAccess.WRITE)
 	if not file or not file.store_string(JSON.stringify(recent)):
 		status.text = "Не вдалося зберегти історію."
@@ -305,7 +308,7 @@ func build_ui():
 		var row := line(panel,12)
 		var axis := label_for(row,"XYZ"[i],16,UI.INK)
 		axis.custom_minimum_size.x = 14
-		var slider := AngleSlider.new()
+		var slider := new_slider()
 		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		slider.min_value = -180
 		slider.max_value = 180
@@ -339,6 +342,9 @@ func build_ui():
 	dialog.use_native_dialog = true
 	add_child(dialog)
 	dialog.file_selected.connect(file_chosen)
+
+func new_slider() -> HSlider:
+	return AngleSlider.new()
 
 var mode := 0
 
@@ -385,8 +391,10 @@ func open_model(path: String):
 		return
 	if install(scene,path.get_file()): remember(path)
 
+var keep_library_open := false
+
 func install(scene: Node3D, caption: String) -> bool:
-	show_recent(false)
+	if not (keep_library_open and library.visible): show_recent(false)
 	var holder := Node3D.new()
 	add_child(holder)
 	holder.add_child(scene)
@@ -437,7 +445,7 @@ func install(scene: Node3D, caption: String) -> bool:
 			bones.add_item(rig.get_bone_name(i))
 			origin.append(rig.get_bone_pose_rotation(i))
 			angles.append(Vector3.ZERO)
-		status.text = "Кісток у скелеті — %d" % angles.size()
+		status.text = ""
 	else:
 		status.text = "Модель без скелета. Доступний огляд."
 	show_joints.button_pressed = not handles.is_empty()

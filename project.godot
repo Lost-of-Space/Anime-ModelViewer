@@ -14,3 +14,42 @@ window/stretch/mode="disabled"
 [rendering]
 renderer/rendering_method="gl_compatibility"
 anti_aliasing/quality/msaa_3d=2
+
+[shader_globals]
+
+ui_milk={
+"type": "vec4",
+"value": Vector4(0.93, 0.95, 0.96, 0.216)
+}
+ui_mint={
+"type": "vec4",
+"value": Vector4(0.36, 0.85, 0.8, 0.74)
+}
+ui_night={
+"type": "vec4",
+"value": Vector4(0.075, 0.07, 0.115, 0.915)
+}
+ui_halo={
+"type": "vec4",
+"value": Vector4(0.6, 0.27, 0.94, 1)
+}
+ui_shade={
+"type": "float",
+"value": 1.0
+}
+ui_shine={
+"type": "float",
+"value": 1.0
+}
+ui_rainbow={
+"type": "float",
+"value": 1.0
+}
+ui_lift={
+"type": "float",
+"value": 1.0
+}
+ui_cards={
+"type": "float",
+"value": 1.0
+}

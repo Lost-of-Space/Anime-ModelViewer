@@ -53,13 +53,13 @@ func bind(skeleton: Skeleton3D):
 			n = n.replace(part,"")
 		names[n] = i
 	head = names.get("頭",names.get("head",names.get("голова",-1)))
-	chest = find_bone(names,["上半身2","тулуб","upperchest","chest","spine2"])
+	chest = find_bone(names,["上半身2","上半身２","上半身1","上半身１","上半身","тулуб","upperchest","chest","spine2","spine"])
 	for left in [true,false]:
 		var jp := "左" if left else "右"
 		var side := "left" if left else "right"
 		var s := side.left(1)
 		var a := find_bone(names,[jp+"腕","плече"+s,side+"upperarm",side+"arm","upperarm"+s,s+"upperarm"])
-		var b := find_bone(names,[jp+"ひじ","лікоть"+s,side+"lowerarm",side+"forearm","forearm"+s,"lowerarm"+s,s+"forearm"])
+		var b := find_bone(names,[jp+"ひじ",jp+"肘","лікоть"+s,side+"lowerarm",side+"forearm","forearm"+s,"lowerarm"+s,s+"forearm"])
 		var c := find_bone(names,[jp+"手首","кисть"+s,side+"hand",side+"wrist","hand"+s,s+"hand"])
 		if a<0 or b<0 or c<0: continue
 		if not ancestor(a,b) or not ancestor(b,c): continue
@@ -182,6 +182,11 @@ func grab(camera: Camera3D, mouse: Vector2) -> bool:
 	var outward := Vector3.RIGHT*signf(upper.x)
 	pole = Vector3.DOWN*.75+outward*.6+Vector3.FORWARD
 	return true
+
+func shift(by: Vector3):
+	contact += by
+	anchor_world += by
+	shoulder_world += by
 
 func move_depth(amount: float):
 	var travel := maxf(reach,1.45)
