@@ -9,6 +9,7 @@ extends RefCounted
 const G := 12.3
 const STEP := 1./240.
 const Cloth = preload("res://living/cloth.gd")
+const Weave = preload("res://living/weave.gd")
 const Finder = preload("res://volume/interaction.gd")
 const Zone = preload("res://volume/presence.gd").Zone
 const Poses = preload("res://living/poses.gd")
@@ -692,26 +693,31 @@ var skirt := PackedFloat32Array()
 
 func measure_skirt():
 	skirt.clear()
-	if rig.find_bone("裙_9_14")<0: return
-	for c in 15:
-		for row in 10:
-			if rig.find_bone("裙_%d_%d"%[row,c])<0: return
+	if not rig.has_meta("pmx_bodies"): return
+	for sheet in Weave.read(rig).sheets:
+		if sheet.kind==Weave.SKIRT and sheet.ring: measure_sheet(sheet)
+
+func measure_sheet(sheet: Dictionary):
 	skirt.resize(WAYS*LEVELS)
+	var columns: int = sheet.columns.size()
+	var last: int = sheet.rows-1
 	var chains := []
-	for c in 15:
+	for line in sheet.columns:
 		var chain := []
-		for row in 10: chain.append((at(rig.find_bone("裙_%d_%d"%[row,c]))-rest_pos[pelvis])/unit)
-		chain.append(chain[9]*2.-chain[8])
+		for row in last+1:
+			chain.append((at(line[row])-rest_pos[pelvis])/unit if row<line.size() else chain[-1])
+		chain.append(chain[last]*2.-chain[last-1])
 		chains.append(chain)
-	for c in 15:
+	for c in columns:
 		for part in 6:
-			for row in 30:
+			for row in (last+1)*3:
 				var t := row/3.
-				var i := mini(int(t),9)
+				var i := mini(int(t),last)
 				var u := part/6.
-				var p: Vector3 = chains[c][i].lerp(chains[c][i+1],t-i).lerp(chains[(c+1)%15][i].lerp(chains[(c+1)%15][i+1],t-i),u)
+				var beside: Array = chains[(c+1)%columns]
+				var p: Vector3 = chains[c][i].lerp(chains[c][i+1],t-i).lerp(beside[i].lerp(beside[i+1],t-i),u)
 				# Hands meet the drawn panel, not the bone behind it.
-				var thick := lerpf(Cloth.layer(t,c),Cloth.layer(t,(c+1)%15),u)
+				var thick := lerpf(Cloth.layer(sheet,t,c),Cloth.layer(sheet,t,(c+1)%columns),u)
 				p += Vector3(p.x,0.,p.z-MIDDLE).normalized()*thick
 				var way := posmod(roundi(atan2(p.x,p.z-MIDDLE)/TAU*WAYS),WAYS)
 				var level := roundi((TOP-p.y)/DROP)

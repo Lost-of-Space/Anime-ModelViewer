@@ -1,4 +1,5 @@
 extends "res://vivian.gd"
+const Weave = preload("res://living/weave.gd")
 
 # PMX models vary in index width, deformation bones and available expressions.
 var data: PackedByteArray
@@ -28,6 +29,11 @@ func real32() -> float:
 		return 0.
 	return value
 
+# Some authors give the hair a mass of trillions; that is no reason to lose the physics of the whole model.
+func loose() -> float:
+	var value := data.decode_float(take(4))
+	return clampf(value,-1000000.,1000000.) if is_finite(value) else 0.
+
 func vector() -> Vector3:
 	return Vector3(real32(),real32(),-real32())
 
@@ -52,14 +58,75 @@ func texture_for(bytes: PackedByteArray) -> Texture2D:
 		255: err = img.load_jpg_from_buffer(bytes)
 		66: err = img.load_bmp_from_buffer(bytes)
 		82: err = img.load_webp_from_buffer(bytes)
+		# This format has no signature, only a list of kinds.
+		0: if bytes[2] in [1,2,3,9,10,11]: err = img.load_tga_from_buffer(bytes)
 	if err!=OK: return null
 	img.generate_mipmaps()
 	return ImageTexture.create_from_image(img)
 
-func read_face():
+func raw_vector() -> Vector3:
+	return Vector3(real32(),real32(),real32())
+
+# The weights and joints of hair and clothes. Without them the model is still good.
+func read_dynamics(rig: Skeleton3D):
+	var bones := rig.get_bone_count()
+	for i in mini(number(),4096):
+		string()
+		string()
+		take(1)
+		for j in number():
+			if failed: return
+			var kind := number(1)
+			take(data[14] if kind==0 else data[15])
+	var bodies := []
+	var count := number()
+	if failed or count>8192: return
+	for i in count:
+		var title := string()
+		string()
+		var bone := index(data[14])
+		var group := number(1)
+		var mask := number(2)
+		var shape := number(1)
+		var size := raw_vector()
+		var center := vector()
+		var turned := raw_vector()
+		var mass := loose()
+		var drag := loose()
+		var damping := loose()
+		take(8)
+		var mode := number(1)
+		if failed: return
+		bodies.append({"name":title,"bone":bone if bone>=0 and bone<bones else 65535,"group":group,"mask":mask,"shape":shape,
+			"size":size,"center":center,"rotation":Vector3(-turned.x,-turned.y,turned.z),"mass":mass,"drag":drag,"damping":damping,"mode":mode})
+	var joints := []
+	count = number()
+	if failed or count>16384: return
+	for i in count:
+		string()
+		string()
+		take(1)
+		var a := index(data[16])
+		var b := index(data[16])
+		take(12)
+		var turned := raw_vector()
+		take(24)
+		var lo := raw_vector()
+		var hi := raw_vector()
+		take(12)
+		var spring := Vector3(loose(),loose(),loose())
+		if failed: return
+		if a<0 or b<0 or a>=bodies.size() or b>=bodies.size(): continue
+		joints.append({"a":a,"b":b,"frame":Basis.from_euler(Vector3(-turned.x,-turned.y,turned.z)),"lo":Vector3(-hi.x,-hi.y,lo.z),
+			"hi":Vector3(-lo.x,-lo.y,hi.z),"spring":spring})
+	rig.set_meta("pmx_bodies",bodies)
+	rig.set_meta("pmx_joints",joints)
+
+# False when the rest of the file cannot be reached.
+func read_face() -> bool:
 	# Unsupported morphs never invalidate the already parsed body.
 	var count := number()
-	if count>2048: return
+	if count>4096: return false
 	var wanted := ["まばたき","ウィンク","笑い","びっくり","にやり","お","ワ２","にこり","悲しむ","怒り目","口角下げ左","口角下げ右","下眼上","下眼上左","下眼上右"]
 	var widths := [data[15]+4,data[11]+12,data[14]+28,data[11]+16,data[11]+16,data[11]+16,data[11]+16,data[11]+16,data[13]+113,data[15]+4,data[16]+25]
 	var budget := 120000
@@ -69,7 +136,7 @@ func read_face():
 		take(1)
 		var kind := number(1)
 		var changes := number()
-		if failed or kind>=widths.size(): return
+		if failed or kind>=widths.size(): return false
 		if kind!=1 or key not in wanted or changes>budget:
 			take(changes*widths[kind])
 			continue
@@ -77,10 +144,11 @@ func read_face():
 		for j in changes:
 			var v := number(data[11])
 			var delta := vector()
-			if failed or v>=vertices.size(): return
+			if failed or v>=vertices.size(): return false
 			offsets[v] = delta
 		budget -= changes
 		if not offsets.is_empty(): shapes[key] = offsets
+	return not failed
 
 func parse(files: Dictionary, path: String) -> Skeleton3D:
 	data = files.get(path,PackedByteArray())
@@ -206,7 +274,9 @@ func parse(files: Dictionary, path: String) -> Skeleton3D:
 	influence.resize(count)
 	for i in ids.size(): influence[ids[i]] += weights[i]
 	rig.set_meta("skin_influence",influence)
-	read_face()
+	if read_face():
+		read_dynamics(rig)
+		Weave.read(rig,vertices,ids,weights)
 	if not shapes.is_empty() and parts.size()<128:
 		attach_meshes(rig)
 		rig.remove_meta("brow_shapes")

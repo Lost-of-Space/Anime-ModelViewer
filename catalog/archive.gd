@@ -8,9 +8,25 @@ var variants := []
 var remaining := 768*1024*1024
 var count := 0
 var files := {}
+const Rar = preload("res://catalog/rar.gd")
+const PACKS := ["zip","rar"]
+const TAKEN := ["pmx","zip","rar","png","bmp","jpg","jpeg","webp","tga"]
+
+# Archives made on a Mac hold UTF-8 names without saying so. Chinese and Japanese take three bytes a letter there.
+func is_utf(bytes: PackedByteArray) -> bool:
+	var i := 0
+	var found := false
+	while i<bytes.size():
+		if bytes[i]<128:
+			i += 1
+			continue
+		if i+2>=bytes.size() or bytes[i]&0xf0!=0xe0 or bytes[i+1]&0xc0!=0x80 or bytes[i+2]&0xc0!=0x80: return false
+		found = true
+		i += 3
+	return found
 
 func decode_name(bytes: PackedByteArray, utf: bool) -> String:
-	if utf: return bytes.get_string_from_utf8()
+	if utf or is_utf(bytes): return bytes.get_string_from_utf8()
 	var text := ""
 	var i := 0
 	while i<bytes.size():
@@ -48,47 +64,60 @@ func aliases(data: PackedByteArray) -> Dictionary:
 			for j in n:
 				data[at+46+j] = key.unicode_at(j)
 				data[local+30+j] = key.unicode_at(j)
-			if path.get_extension() in ["pmx","zip","png","bmp","jpg","jpeg","webp"] and length<=MAX_FILE:
+			if path.get_extension() in TAKEN and length<=MAX_FILE:
 				names[path] = [key,length]
 		at += 46+n+data.decode_u16(at+30)+data.decode_u16(at+32)
 	return names
+
+# What this pass needs of a pack: the packs inside, the models to choose from, or one model with its textures.
+func wanted(name: String, size: int, prefix: String, depth: int, selected: String) -> bool:
+	if not name.get_extension() in TAKEN or size>MAX_FILE: return false
+	var full := prefix+name
+	if name.get_extension() in PACKS: return selected=="" or selected.begins_with(full+"|")
+	if selected!="": return selected.get_slice_count("|")==depth+1 and selected.begins_with(prefix) and (selected==full or not name.ends_with(".pmx"))
+	var stem := name.get_file().get_basename()
+	return name.ends_with(".pmx") and size>=350000 and not (stem.contains("碰撞") or stem.contains("翅膀") or stem.contains("武器"))
 
 func scan(data: PackedByteArray, prefix := "", depth := 0, selected := ""):
 	if depth>2 or count>=24 or data.size()>remaining: return
 	count += 1
 	remaining -= data.size()
-	var names := aliases(data)
+	var packed := Rar.fits(data)
+	var names: Dictionary = Rar.new().aliases(data) if packed else aliases(data)
+	var budget := remaining
+	for name in names.keys():
+		var size: int = names[name][1]
+		if size>budget or not wanted(name,size,prefix,depth,selected): names.erase(name)
+		else: budget -= size
 	if names.is_empty(): return
-	var tmp := "user://.preview-%d-%d-%d.zip"%[OS.get_process_id(),get_instance_id(),count]
-	var f := FileAccess.open(tmp,FileAccess.WRITE)
+	var tmp := "user://.preview-%d-%d-%d"%[OS.get_process_id(),get_instance_id(),count]
+	var f := FileAccess.open(tmp+".zip",FileAccess.WRITE)
 	if not f: return
 	f.store_buffer(data)
 	f.close()
+	if packed:
+		DirAccess.make_dir_absolute(tmp)
+		Rar.unpack(tmp+".zip",tmp,names.values().map(func(entry): return entry[0]))
+		DirAccess.remove_absolute(tmp+".zip")
+		for name in names: accept(name,FileAccess.get_file_as_bytes(tmp.path_join(names[name][0])),prefix,depth,selected)
+		for file in DirAccess.get_files_at(tmp): DirAccess.remove_absolute(tmp.path_join(file))
+		DirAccess.remove_absolute(tmp)
+		return
 	var zip := ZIPReader.new()
-	if zip.open(tmp)==OK:
-		for name in names:
-			var full: String = prefix+name
-			var entry: Array = names[name]
-			if entry[1]>remaining: continue
-			if name.ends_with(".zip"):
-				if selected=="" or selected.begins_with(full+"|"):
-					scan(zip.read_file(entry[0]),full+"|",depth+1,selected)
-			elif selected=="":
-				if not name.ends_with(".pmx") or entry[1]<350000: continue
-				var stem: String = name.get_file().get_basename()
-				if stem.contains("碰撞") or stem.contains("翅膀") or stem.contains("武器"): continue
-				var bytes := zip.read_file(entry[0])
-				remaining -= entry[1]
-				if bytes.size()>20 and bytes.decode_u32(0)==0x20584d50:
-					if has_spine(bytes):
-						var skin := full.contains("皮肤") or full.contains("时装") or full.contains("skin")
-						var item := {"path":full,"skin":skin,"size":entry[1]}
-						variants.append(item)
-			elif selected.get_slice_count("|")==depth+1 and selected.begins_with(prefix) and (selected==full or not name.ends_with(".pmx")):
-				remaining -= entry[1]
-				files[name] = zip.read_file(entry[0])
+	if zip.open(tmp+".zip")==OK:
+		for name in names: accept(name,zip.read_file(names[name][0]),prefix,depth,selected)
 		zip.close()
-	DirAccess.remove_absolute(tmp)
+	DirAccess.remove_absolute(tmp+".zip")
+
+func accept(name: String, bytes: PackedByteArray, prefix: String, depth: int, selected: String):
+	var full := prefix+name
+	if name.get_extension() in PACKS:
+		scan(bytes,full+"|",depth+1,selected)
+		return
+	remaining -= bytes.size()
+	if selected!="": files[name] = bytes
+	elif bytes.size()>20 and bytes.decode_u32(0)==0x20584d50 and has_spine(bytes):
+		variants.append({"path":full,"skin":["皮肤","时装","泳装","skin"].any(func(word): return full.contains(word)),"size":bytes.size()})
 
 func read(path: String, selected := ""):
 	var f := FileAccess.open(path,FileAccess.READ)

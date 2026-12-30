@@ -405,7 +405,8 @@ func install(scene: Node3D, caption: String) -> bool:
 		if mesh.mesh:
 			var box: AABB = mesh.global_transform * mesh.get_aabb()
 			bounds = bounds.merge(box) if bounds.has_surface() else box
-	var extent := bounds.get_longest_axis_size()
+	# A person is as large as they are tall, however wide the wings are.
+	var extent := bounds.size.y if scene.has_meta("catalog_pmx") else bounds.get_longest_axis_size()
 	if extent <= 0 or not bounds.is_finite():
 		holder.free()
 		status.text = "У файлі немає видимої геометрії."

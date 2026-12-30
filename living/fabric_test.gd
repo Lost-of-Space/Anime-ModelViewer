@@ -23,8 +23,11 @@ func run():
 		var high := -low
 		var rear := 0.
 		var peak := 0.
-		for i in 204:
+		var t := 0.
+		var frames := 0
+		while t<3.4:
 			await process_frame
+			t += root.get_process_delta_time()
 			var soft := 0.
 			for link in app.dynamics.links:
 				soft = maxf(soft,link.shift.length())
@@ -34,10 +37,12 @@ func run():
 			var sample := Vector4(hair.y,hem,sleeve,soft)
 			assert(sample.is_finite())
 			peak = maxf(peak,soft)
-			if i<100: continue
+			if t<1.7: continue
+			frames += 1
 			low = low.min(sample)
 			high = high.max(sample)
-			rear -= hair.z/104.
+			rear -= hair.z
+		rear /= frames
 		print("Fabric ",key," min ",low," max ",high," range ",high-low," rear ",rear," soft peak ",peak)
 		var span := high-low
 		assert(peak<.02 and high.z<.14)
@@ -45,7 +50,7 @@ func run():
 		elif key.is_empty():
 			assert(span.x<.06 and span.y<.03 and high.w<.004 and rear<.32)
 		else:
-			assert(span.x>walk_range.x*2. and rear>.42)
+			assert(span.x>walk_range.x*1.5 and rear>.3 and rear<.52) # an arc, not a flag: see VisualConcepts
 			assert(span.y>walk_range.y*2. and span.y<.24)
 			assert(span.z>walk_range.z and span.w>walk_range.w)
 	for file in [app.history_path,app.settings_path]:
