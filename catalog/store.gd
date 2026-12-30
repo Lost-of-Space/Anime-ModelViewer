@@ -2,6 +2,7 @@ extends Node
 
 signal changed
 signal finished(ok: bool, message: String)
+signal measured(id: String)
 const Source = preload("res://catalog/bilibili.gd")
 const BASE := "https://www.bilibili.com/blackboard/"
 const MAX_ARCHIVE := 384*1024*1024
@@ -15,6 +16,9 @@ var succeeded := 0
 var current := ""
 var active := ""
 var request := HTTPRequest.new()
+var probe := HTTPRequest.new()
+var sizes := {}
+var asked := ""               # the set whose size is on its way
 var temp := ""
 var pattern := RegEx.new()
 
@@ -24,6 +28,10 @@ func _ready():
 	request.use_threads = true
 	request.max_redirects = 0
 	request.request_completed.connect(completed)
+	add_child(probe)
+	probe.timeout = 12.
+	probe.max_redirects = 0
+	probe.request_completed.connect(told)
 	DirAccess.make_dir_recursive_absolute(folder)
 	for row in Source.PACKS:
 		var id := str(row[3])
@@ -66,6 +74,35 @@ func list_ids() -> Array:
 func path(id: String) -> String:
 	return folder+"/"+str(packs[id].title).validate_filename()+" - "+id+".zip"
 
+# Bytes of a set: of the file, or as told by the source. Zero while nobody knows.
+func size(id: String) -> int:
+	if FileAccess.file_exists(path(id)):
+		var f := FileAccess.open(path(id),FileAccess.READ)
+		return f.get_length() if f else 0
+	if active==id and request.get_body_size()>0: return request.get_body_size()
+	return Source.SIZES.get(id,sizes.get(id,0))
+
+static func megabytes(bytes: int) -> String:
+	return "%d МБ"%maxi(1,roundi(bytes/1048576.))
+
+# Sets that came with a newer page are not in the list yet: ask for the length alone.
+func ask_size(id: String):
+	if size(id)>0 or asked!="" or not packs.has(id): return
+	asked = id
+	if probe.request(address(id),HEADERS,HTTPClient.METHOD_HEAD)!=OK: asked = ""
+
+func told(result: int, code: int, headers: PackedStringArray, _data: PackedByteArray):
+	var id := asked
+	asked = ""
+	if result!=HTTPRequest.RESULT_SUCCESS or code!=200: return
+	for line in headers:
+		if line.to_lower().begins_with("content-length:"): sizes[id] = line.get_slice(":",1).strip_edges().to_int()
+	if sizes.get(id,0)>0: measured.emit(id)
+
+func address(id: String) -> String:
+	var url: String = packs[id].url
+	return url.get_base_dir()+"/"+url.get_file().uri_decode().uri_encode().replace("%2B","+")
+
 func busy() -> bool:
 	return current!="" or active!=""
 
@@ -99,10 +136,8 @@ func download(id: String):
 	request.download_file = temp
 	request.body_size_limit = MAX_ARCHIVE
 	request.timeout = 180.
-	var url: String = packs[id].url
-	url = url.get_base_dir()+"/"+url.get_file().uri_decode().uri_encode().replace("%2B","+")
 	changed.emit()
-	if request.request(url,HEADERS)!=OK: stop("Не вдалося почати завантаження")
+	if request.request(address(id),HEADERS)!=OK: stop("Не вдалося почати завантаження")
 
 # Check the local header and the end of the central directory before publishing
 # the file. Do not extract or execute any content from these third-party ZIPs.

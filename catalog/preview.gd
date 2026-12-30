@@ -71,6 +71,7 @@ func setup(viewer, source, images):
 	add_child(close)
 	close.tooltip_text = "Закрити   Esc"
 	resized.connect(arrange)
+	store.measured.connect(func(which_one): if wanted and which_one==id: refresh())
 	store.finished.connect(func(ok, line):
 		if wanted:
 			refresh()
@@ -136,7 +137,9 @@ func refresh():
 	title.text = person[0]
 	title.tooltip_text = pack.title
 	about.text = "Zenless Zone Zero"
-	version.text = "Версія "+pack.version
+	var bytes: int = store.size(id)
+	version.text = "Версія "+pack.version+("  ·  "+store.megabytes(bytes) if bytes else "")
+	store.ask_size(id)
 	words.text = ""
 	var here := saved()
 	folder.visible = here

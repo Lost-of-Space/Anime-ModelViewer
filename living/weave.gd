@@ -34,6 +34,8 @@ var over := {}                # knot -> knot above it
 var left := {}                # knot -> how many links are below it
 var kinds := {}               # bone of a strand -> kind
 var parts := {}               # bone of a strand -> Vector2i(part of the body, side)
+var clasps := {}              # bones on the head that hold ribbons
+var outline := PackedVector3Array()  # how far hips and thighs reach to all sides
 var thick := {}               # limb*2+side -> radii, only where they were measured
 var rig: Skeleton3D
 var up := {}
@@ -191,6 +193,42 @@ func pin_ornaments():
 		for k in rig.get_bone_children(above):
 			if k!=i and hangs.has(k) and reach[k]>1.5*reach[i]: goes_on = true
 		if small and goes_on or not hangs.has(above): hangs.erase(i)
+	pin_roots(reach)
+
+# What grows from the head in several branches has a root that sits on the head: a clasp, a
+# knot of ribbons, the parting of a fringe. The root stays put and so do its little parts
+# and the loops of a bow. Only the long ends swing.
+func pin_roots(reach: Dictionary):
+	var top := bone(["頭"])
+	for i in reach:
+		if not hangs.has(i) or hangs.has(rig.get_bone_parent(i)) or not under(i,top): continue
+		var kids := Array(rig.get_bone_children(i)).filter(func(k): return hangs.has(k))
+		if kids.size()<2: continue
+		var longest := 0.
+		var shortest := INF
+		for k in kids:
+			longest = maxf(longest,reach[k])
+			shortest = minf(shortest,reach[k])
+		var clasp := kids.size()>3 and shortest<.35*longest
+		hangs.erase(i)
+		if clasp: clasps[i] = true
+		for k in kids:
+			var way := end_of(k)-places[i]
+			var loop: bool = clasp and reach[k]<2.6 and way.normalized().y>-.85
+			if loop or reach[k]<1.2: unhang(k)
+
+func unhang(i: int):
+	hangs.erase(i)
+	for k in rig.get_bone_children(i): unhang(k)
+
+# The far end of the longest branch below a bone.
+func end_of(i: int) -> Vector3:
+	var best := places[i]
+	for k in rig.get_bone_children(i):
+		if not hangs.has(k): continue
+		var far := end_of(k)
+		if far.distance_to(places[i])>best.distance_to(places[i]): best = far
+	return best if best!=places[i] else tip_of(i)
 
 func tip_of(i: int) -> Vector3:
 	if ends.has(i): return ends[i]
@@ -355,6 +393,7 @@ func sort_strand(run: Array, used: Dictionary):
 	var kind := RIBBON
 	# A branch is made of the same stuff as the strand it grows from.
 	if kinds.has(above) and kinds[above]!=PLUME: kind = kinds[above]
+	elif clasps.has(above): kind = RIBBON
 	elif at.x==HEAD:
 		var neck := bone(["首","頭"])
 		if tip.y>a.y+.35*length: kind = EAR
@@ -370,8 +409,9 @@ func tie(run: Array) -> Array:
 	var n := run.size()
 	var length := 0.
 	for k in range(1,n): length += places[run[k]].distance_to(places[run[k-1]])
-	var links := clampi(roundi(length/1.5),4,7)
-	if n<=links+1: return run
+	# As few joints as its length needs. A short lock is one swinging piece.
+	var links := clampi(roundi(length/1.1),1,6)
+	if n<=links: return run
 	var marks := {}
 	for j in links: marks[roundi(float(j)*n/links)] = true
 	# Whatever is sewn on needs a real point to hang from.
@@ -432,11 +472,20 @@ func measure(vertices: PackedVector3Array, ids: PackedInt32Array, weights: Packe
 		near.append(PackedFloat32Array())
 		far.append(PackedFloat32Array())
 	var off := {}
+	var hips := bone(["下半身"])
+	var middle := places[hips] if hips>=0 else Vector3.ZERO
+	var cells := {}
 	for v in vertices.size():
 		var best := v*4
 		for j in range(v*4+1,v*4+4):
 			if weights[j]>weights[best]: best = j
 		var i := ids[best]
+		if limb_of[i] in [0,1] or i==hips or limb_of[i]==-1 and hips>=0 and rig.get_bone_parent(i)==hips:
+			# The outermost point of the body for every direction and height.
+			var flat := Vector2(vertices[v].x-middle.x,vertices[v].z-middle.z)
+			var cell := Vector2i(roundi(flat.angle()/TAU*36.),roundi(vertices[v].y/.25))
+			var old = cells.get(cell)
+			if old==null or flat.length()>Vector2(old.x-middle.x,old.z-middle.z).length(): cells[cell] = vertices[v]
 		if limb_of[i]>=0:
 			var n := limb_of[i]
 			var d: Vector3 = way[n]
@@ -448,6 +497,7 @@ func measure(vertices: PackedVector3Array, ids: PackedInt32Array, weights: Packe
 			var key: Vector2i = column_of[i]
 			var out: Vector3 = (places[i]-middles[key.x])*Vector3(1.,0.,1.)
 			if out.length()>.1: off.get_or_add(key,PackedFloat32Array()).append((vertices[v]-places[i]).dot(out.normalized()))
+	outline = PackedVector3Array(cells.values())
 	for n in 8:
 		var limb := n/2
 		var radii: Vector2 = THICK[limb]

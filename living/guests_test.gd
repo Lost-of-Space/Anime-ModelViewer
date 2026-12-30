@@ -88,12 +88,26 @@ func check_bow():
 	var bow: int = add.call("bow",ends[1],rig.get_bone_global_rest(ends[0]).origin+Vector3(.2,0.,-.2),1)
 	var stays := rig.get_bone_global_rest(bow).origin
 	joints.append({"a":ends[0],"b":bow})
+	# A clasp with a pendant, two loops and two ribbons.
+	var clasp: int = add.call("clasp",head,Vector3(0.,19.5,-1.5),1)
+	var little: int = add.call("pendant",clasp,Vector3(0.,19.3,-1.7),1)
+	var loops := []
+	var ribbons := []
+	for side in [1.,-1.]:
+		loops.append(add.call("loop%d"%side,clasp,Vector3(side*.6,19.4,-1.5),1))
+		add.call("loop end%d"%side,loops[-1],Vector3(side*1.4,19.1,-1.5),1)
+		var above := clasp
+		for k in 4:
+			above = add.call("ribbon%d_%d"%[side,k],above,Vector3(side*.3,18.8-k*.8,-1.8),1)
+			if k==0: ribbons.append(above)
 	rig.set_meta("catalog_pmx",true)
 	rig.set_meta("pmx_bodies",bodies)
 	rig.set_meta("pmx_joints",joints)
 	var weave = preload("res://living/weave.gd").read(rig)
 	check(rig.get_bone_parent(bow)==ends[0] and rig.get_bone_global_rest(bow).origin.distance_to(stays)<.001,"The bow stays on the wrong plait")
-	check(not weave.hangs.has(bow) and weave.plaits.size()==2 and weave.plaits.all(func(p): return p.bones.size()==12),"The bow is not one piece with its plait")
+	check(not weave.hangs.has(bow) and weave.plaits.filter(func(p): return p.bones.size()==12).size()==2,"The bow is not one piece with its plait")
+	check(not weave.hangs.has(clasp) and not weave.hangs.has(little) and not weave.hangs.has(loops[0]) and not weave.hangs.has(loops[1]),"The clasp does not sit still on the head")
+	check(ribbons.all(func(i): return weave.hangs.has(i) and weave.kinds[i]==weave.RIBBON),"The ribbons of the clasp do not hang")
 	rig.free()
 
 # How much it trembles: the change of speed, not the slow sway of breathing.
@@ -144,6 +158,11 @@ func run():
 		check(c!=null and c.count>10 and c.weave.guest,what+": nothing moves")
 		if c==null or c.count==0: continue
 		print(what,": ",c.count," points, ",c.sheets.size()," sheets")
+		# Resting hands lie beside the legs.
+		var b = app.body
+		for k in 2:
+			var fingers: Vector3 = b.x[b.TL+k]+(b.x[b.TL+k]-b.x[b.WL+k])*.3
+			check(b.skirt_push(fingers,.12*b.unit).length()<.1*b.unit,what+": a hand sinks into the leg")
 		if path==paths[0]:
 			check(c.sheets.any(func(s): return s[3]==0),"The skirt was not found")
 			check(c.kind.has(3),"The long hair was not found")

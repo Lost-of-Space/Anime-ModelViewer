@@ -690,12 +690,44 @@ const TOP := 1.4
 const DROP := .26
 const MIDDLE := -.7
 var skirt := PackedFloat32Array()
+var bare := false             # no skirt, the table holds the hips alone
 
 func measure_skirt():
 	skirt.clear()
+	bare = false
 	if not rig.has_meta("pmx_bodies"): return
-	for sheet in Weave.read(rig).sheets:
+	var weave := Weave.read(rig)
+	for sheet in weave.sheets:
 		if sheet.kind==Weave.SKIRT and sheet.ring: measure_sheet(sheet)
+	measure_hips(weave.outline)
+
+# Hips and thighs of a downloaded character as they are drawn. Arms keep off them the same
+# way they keep off a skirt.
+func measure_hips(outline: PackedVector3Array):
+	bare = not outline.is_empty() and skirt.is_empty()
+	if not bare: return
+	skirt.resize(WAYS*LEVELS)
+	var mine := PackedFloat32Array()
+	mine.resize(WAYS*LEVELS)
+	for point in outline:
+		var p: Vector3 = (rig.global_transform*point-rest_pos[pelvis])/unit
+		var way := posmod(roundi(atan2(p.x,p.z-MIDDLE)/TAU*WAYS),WAYS)
+		var height: float = (TOP-p.y)/DROP
+		for level in [floori(height),ceili(height)]:
+			if level>=0 and level<LEVELS: mine[way*LEVELS+level] = maxf(mine[way*LEVELS+level],Vector2(p.x,p.z-MIDDLE).length())
+	# Smooth, or a resting hand would shiver on every edge.
+	for n in mine.size():
+		var sum := 0.
+		var share := 0.
+		for way in [-1,0,1]:
+			for level in [-1,0,1]:
+				if n%LEVELS+level<0 or n%LEVELS+level>=LEVELS: continue
+				var reach := mine[posmod(n/LEVELS+way,WAYS)*LEVELS+n%LEVELS+level]
+				if reach==0.: continue
+				var worth := (2.-absi(way))*(2.-absi(level))
+				sum += reach*worth
+				share += worth
+		skirt[n] = sum/share if share>0. else 0.
 
 func measure_sheet(sheet: Dictionary):
 	skirt.resize(WAYS*LEVELS)
@@ -2088,7 +2120,7 @@ func collide():
 		var own := .4*unit
 		press_out(SL+k,EL+k,.45,own)
 		press_out(EL+k,WL+k,0.,.36*unit)
-		press_out(WL+k,TL+k,0.,.34*unit)
+		press_out(WL+k,TL+k,0.,(.42 if bare else .34)*unit)
 	# Arms are solid for each other as well.
 	for pair in [[EL,WL],[WL,TL]]:
 		for other in [[ER,WR],[WR,TR]]:
@@ -2115,7 +2147,10 @@ func press_out(a: int, b: int, first: float, radius: float):
 	# Fingers reach further than the palm that is simulated.
 	var free_swing: float = arm_share[(b-SL)%2] if b>=SL else 0.
 	for t in ([.5,1.,1.5] if b>=TL else [.5,1.]):
-		var cloth := skirt_push(x[a].lerp(x[b],t),radius)*.6*(1.-free_swing)
+		var cloth := skirt_push(x[a].lerp(x[b],t),radius)*.6
+		# A swinging arm brushes a skirt aside. It passes beside a leg, never through it.
+		var beside := cloth.project(Vector3.RIGHT.rotated(Vector3.UP,yaw)) if bare else Vector3.ZERO
+		cloth = cloth.lerp(beside,free_swing)
 		if cloth==Vector3.ZERO: continue
 		x[P] -= cloth*lerpf(MASS[a],MASS[b],t)/MASS[P]
 		shove(a,b,t,cloth)

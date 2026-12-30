@@ -174,7 +174,8 @@ func setup_library(app):
 		layout_content(app))
 	library_bar.hide()
 	content.resized.connect(layout_content.bind(app))
-	left.add_child(app.downloads.confirm)
+	app.overlay.add_child(app.downloads.confirm)
+	app.downloads.confirm.theme = app.hud.theme
 
 func layout_content(app):
 	library_bar.size = Vector2(content.size.x,46)
